@@ -1940,7 +1940,7 @@ fn microvm_mcp_server_full_agent_workflow_and_recovery() {
 
     let list = mcp.rpc("tools/list", serde_json::json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 13);
     let handshake_ms = t_init.elapsed().as_secs_f64() * 1000.0;
     assert!(
         handshake_ms < 500.0,
@@ -2065,4 +2065,492 @@ fn microvm_mcp_server_full_agent_workflow_and_recovery() {
     eprintln!("MCP E2E: lazy handshake={handshake_ms:.1} ms, warm sandbox_exec={warm_ms:.1} ms");
     let sb = Sandbox::open(&amp).expect("open mcp amp");
     assert_eq!(sb.verify().expect("verify").sqlite_integrity, "ok");
+}
+
+#[test]
+fn microvm_parent_sigkill_watchdog_zero_orphan_vm() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    if !require_or_skip() {
+        return;
+    }
+
+    let td = TempDir::new().expect("td");
+    let amp = td.path().join("pdeath.amp");
+    let bin = env!("CARGO_BIN_EXE_ampul");
+
+    let mut child = Command::new(bin)
+        .args(["mcp", amp.to_str().expect("amp"), "--image", "alpine:3.21"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn ampul mcp");
+
+    let mcp_pid = child.id();
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+
+    let mut send = |v: serde_json::Value| {
+        writeln!(stdin, "{v}").expect("write");
+        stdin.flush().expect("flush");
+    };
+
+    // 1. Handshake & boot warm VM with a quick command.
+    send(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("init resp");
+
+    send(serde_json::json!({
+        "jsonrpc":"2.0","id":2,"method":"tools/call",
+        "params":{"name":"sandbox_exec","arguments":{"command":"echo ready"}}
+    }));
+    line.clear();
+    reader.read_line(&mut line).expect("ready resp");
+    assert!(line.contains("ready"));
+
+    // 2. Discover child __vm-worker PID before kicking off a long-blocking guest command.
+    let pgrep = Command::new("pgrep")
+        .args(["-P", &mcp_pid.to_string()])
+        .output()
+        .expect("pgrep");
+    let worker_pid: i32 = String::from_utf8_lossy(&pgrep.stdout)
+        .split_whitespace()
+        .next()
+        .expect("expected live child __vm-worker PID")
+        .parse()
+        .expect("parse worker pid");
+    assert!(
+        unsafe { libc::kill(worker_pid, 0) } == 0,
+        "worker {worker_pid} should be alive"
+    );
+
+    // 3. Start a 60s blocking command inside the MicroVM, wait 100ms, then SIGKILL the PARENT!
+    send(serde_json::json!({
+        "jsonrpc":"2.0","id":3,"method":"tools/call",
+        "params":{"name":"sandbox_exec","arguments":{"command":"sleep 60"}}
+    }));
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    let t_kill = Instant::now();
+    unsafe {
+        libc::kill(mcp_pid as libc::pid_t, libc::SIGKILL);
+    }
+    let _ = child.wait();
+
+    // 4. Parent-death pipe watchdog must terminate the worker within 1500 ms (no 60s orphan!).
+    let mut vanished_ms = None;
+    while t_kill.elapsed() < std::time::Duration::from_millis(1500) {
+        if unsafe { libc::kill(worker_pid, 0) } != 0 {
+            vanished_ms = Some(t_kill.elapsed().as_secs_f64() * 1000.0);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    if vanished_ms.is_none() {
+        unsafe {
+            libc::kill(worker_pid, libc::SIGKILL);
+        }
+        panic!("ORPHAN MICROVM DETECTED: worker pid {worker_pid} survived parent SIGKILL!");
+    }
+    eprintln!(
+        "PARENT SIGKILL WATCHDOG: worker pid {worker_pid} self-exited in {:.1} ms",
+        vanished_ms.expect("vanished")
+    );
+
+    let sb = Sandbox::open(&amp).expect("reopen after parent SIGKILL");
+    assert_eq!(sb.verify().expect("verify").sqlite_integrity, "ok");
+}
+
+#[test]
+fn microvm_output_cap_prevents_oom_across_all_exec_paths() {
+    if !require_or_skip() {
+        return;
+    }
+
+    let td = TempDir::new().expect("td");
+    let (_amp, mut sb) = create_alpine_sandbox(
+        td.path(),
+        "capped.amp",
+        Policy {
+            max_output_bytes: 8192,
+            ..Policy::default()
+        },
+    );
+
+    let flood_cmd = [
+        "sh",
+        "-ec",
+        "dd if=/dev/zero bs=1024 count=512 2>/dev/null | tr '\\0' 'A'",
+    ];
+
+    // 1. Single-shot run_with
+    let r1 = sb.run(flood_cmd).expect("single-shot flood");
+    assert_eq!(r1.exit_code, 0);
+    assert!(r1.stdout.len() <= 8192 + 64, "r1 len={}", r1.stdout.len());
+    assert!(
+        String::from_utf8_lossy(&r1.stdout).ends_with("[ampul: output truncated]\n"),
+        "missing truncation marker in run_with"
+    );
+
+    // 2. Streaming run_streaming
+    let mut streamed_bytes = 0usize;
+    let r2 = sb
+        .run_streaming(
+            flood_cmd,
+            &RunOptions::default(),
+            |chunk| streamed_bytes += chunk.len(),
+            |_| {},
+        )
+        .expect("streaming flood");
+    assert_eq!(r2.exit_code, 0);
+    assert_eq!(
+        streamed_bytes,
+        512 * 1024,
+        "live stream delivers full output"
+    );
+    assert!(r2.stdout.len() <= 8192 + 64, "r2 len={}", r2.stdout.len());
+    assert!(
+        String::from_utf8_lossy(&r2.stdout).ends_with("[ampul: output truncated]\n"),
+        "missing truncation marker in run_streaming"
+    );
+
+    // 3. Warm session
+    let mut sess = sb.session().expect("session");
+    let r3 = sess.run(flood_cmd).expect("session flood");
+    assert_eq!(r3.exit_code, 0);
+    assert!(r3.stdout.len() <= 8192 + 64, "r3 len={}", r3.stdout.len());
+    assert!(
+        String::from_utf8_lossy(&r3.stdout).ends_with("[ampul: output truncated]\n"),
+        "missing truncation marker in warm session"
+    );
+    // Warm session must stay healthy for the NEXT command after draining oversized output!
+    let r4 = sess.run(["echo", "still-alive"]).expect("next cmd");
+    assert_eq!(r4.exit_code, 0);
+    assert_eq!(r4.stdout, b"still-alive\n");
+    sess.close().expect("close");
+
+    assert_eq!(sb.verify().expect("verify").sqlite_integrity, "ok");
+}
+
+#[test]
+fn microvm_parallel_4_branches_concurrent_wal_and_eval_cli() {
+    if !require_or_skip() {
+        return;
+    }
+
+    let td = TempDir::new().expect("td");
+    let (amp, mut sb) = create_alpine_sandbox(td.path(), "parallel4.amp", Policy::default());
+    sb.write_file("/workspace/base.txt", b"shared-base\n", 0o644, None, "seed")
+        .expect("seed");
+
+    let tasks: Vec<ampul::ParallelTask> = (1..=4)
+        .map(|i| ampul::ParallelTask {
+            branch: format!("par-{i}"),
+            command: vec![
+                "sh".into(),
+                "-ec".into(),
+                format!("echo branch-{i} > /workspace/out_{i}.txt && cat /workspace/base.txt"),
+            ],
+            workdir: None,
+            env: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            timeout_ms: Some(15_000),
+            network_override: None,
+            note: format!("parallel {i}"),
+        })
+        .collect();
+
+    let t0 = Instant::now();
+    let results = sb.run_parallel("main", &tasks).expect("run_parallel");
+    let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(results.len(), 4);
+
+    for (idx, r) in results.iter().enumerate() {
+        let i = idx + 1;
+        assert_eq!(r.branch, format!("par-{i}"));
+        assert!(
+            r.error.is_none(),
+            "branch {} error: {:?}",
+            r.branch,
+            r.error
+        );
+        let out = r.output.as_ref().expect("output");
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout, b"shared-base\n");
+        // Verify strict branch isolation (par-i has out_i.txt and NOT out_j.txt).
+        assert_eq!(
+            sb.read_file(&r.branch, &format!("/workspace/out_{i}.txt"))
+                .expect("read own"),
+            format!("branch-{i}\n").as_bytes()
+        );
+        let other = (i % 4) + 1;
+        assert!(
+            sb.read_file(&r.branch, &format!("/workspace/out_{other}.txt"))
+                .is_err(),
+            "cross-branch leak between {} and par-{other}",
+            r.branch
+        );
+    }
+
+    // Also verify `ampul --json eval` CLI!
+    let bin = env!("CARGO_BIN_EXE_ampul");
+    let eval_out = std::process::Command::new(bin)
+        .args([
+            "--json",
+            "eval",
+            amp.to_str().expect("amp"),
+            "--from",
+            "main",
+            "-b",
+            "cli-a=echo a-ok > /workspace/a.txt && echo A",
+            "-b",
+            "cli-b=echo b-ok > /workspace/b.txt && echo B",
+        ])
+        .output()
+        .expect("ampul eval");
+    assert!(
+        eval_out.status.success(),
+        "eval failed: {}",
+        String::from_utf8_lossy(&eval_out.stderr)
+    );
+    let eval_j: serde_json::Value = serde_json::from_slice(&eval_out.stdout).expect("eval json");
+    assert_eq!(eval_j["all_ok"], true);
+    assert_eq!(eval_j["results"].as_array().expect("results").len(), 2);
+
+    eprintln!("PARALLEL 4-MICROVM FAN-OUT: wall={wall_ms:.1} ms (4 simultaneous KVM/HVF VMs)");
+    assert_eq!(sb.verify().expect("verify").sqlite_integrity, "ok");
+}
+
+#[test]
+fn microvm_ampulfile_build_cache_invalidation_and_doctor_cli() {
+    if !require_or_skip() {
+        return;
+    }
+
+    let td = TempDir::new().expect("td");
+    let ctx = td.path().join("ctx");
+    std::fs::create_dir_all(ctx.join("app")).expect("mkdir app");
+    std::fs::write(
+        ctx.join("app/check.sh"),
+        "#!/bin/sh\nset -eu\nprintf '%s|%s|v1\\n' \"$APP_MODE\" \"$(cat /opt/dep.txt)\"\n",
+    )
+    .expect("write check.sh");
+    std::fs::write(
+        ctx.join("Ampulfile"),
+        r#"
+FROM alpine:3.21
+WORKDIR /workspace
+ENV APP_MODE=prod
+SECRET DEPLOY_KEY
+POLICY vcpus=2 ram=256 timeout=15000
+RUN mkdir -p /opt && echo dep-cached > /opt/dep.txt
+COPY app /workspace
+RUN sh /workspace/check.sh > /workspace/build_out.txt
+"#,
+    )
+    .expect("write Ampulfile");
+
+    let bin = env!("CARGO_BIN_EXE_ampul");
+    let out1 = td.path().join("out1.amp");
+    let out2 = td.path().join("out2.amp");
+    let out3 = td.path().join("out3.amp");
+
+    let run_build = |out_amp: &std::path::Path, extra: &[&str]| -> serde_json::Value {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args([
+            "--json",
+            "build",
+            out_amp.to_str().expect("out"),
+            "--context",
+            ctx.to_str().expect("ctx"),
+        ]);
+        cmd.args(extra);
+        let o = cmd.output().expect("ampul build");
+        assert!(
+            o.status.success(),
+            "ampul build failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        );
+        serde_json::from_slice(&o.stdout).expect("build json")
+    };
+
+    // 1. Cold build (--no-cache first to guarantee fresh execution, then populate cache).
+    // Actually run normal build #1 (might hit cache only if exact same content ran before;
+    // embed unique nonce in dep.txt? Use tempdir unique nonce in check.sh so build #1 is cold!).
+    let nonce = format!("n{}", std::process::id());
+    std::fs::write(
+        ctx.join("Ampulfile"),
+        format!(
+            r#"
+FROM alpine:3.21
+WORKDIR /workspace
+ENV APP_MODE=prod
+SECRET DEPLOY_KEY
+POLICY vcpus=2 ram=256 timeout=15000
+RUN mkdir -p /opt && echo dep-{nonce} > /opt/dep.txt
+COPY app /workspace
+RUN sh /workspace/check.sh > /workspace/build_out.txt
+"#
+        ),
+    )
+    .expect("write Ampulfile with nonce");
+
+    let b1 = run_build(&out1, &[]);
+    assert_eq!(b1["steps"].as_array().expect("steps").len(), 7);
+    let sb1 = Sandbox::open(&out1).expect("open out1");
+    assert_eq!(
+        sb1.read_file("main", "/workspace/build_out.txt")
+            .expect("read"),
+        format!("prod|dep-{nonce}|v1\n").as_bytes()
+    );
+    assert_eq!(
+        sb1.meta()
+            .expect("meta")
+            .policy
+            .env
+            .get("APP_MODE")
+            .map(String::as_str),
+        Some("prod")
+    );
+    assert_eq!(
+        sb1.meta().expect("meta").policy.required_secrets,
+        vec![SecretName::parse("DEPLOY_KEY").expect("sec")]
+    );
+    assert_eq!(sb1.verify().expect("verify").sqlite_integrity, "ok");
+
+    // 2. Full rebuild with zero edits: 7/7 steps cached, zero VM boot!
+    let t_hit = Instant::now();
+    let b2 = run_build(&out2, &[]);
+    let hit_ms = t_hit.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(b2["cache_hits"], 7, "expected 7/7 cache hits: {b2}");
+
+    // 3. Edit ONLY app/check.sh -> steps 1..=5 (including `RUN echo dep-...`) hit cache,
+    //    only step 6 (COPY) and step 7 (RUN check.sh) rebuild!
+    std::fs::write(
+        ctx.join("app/check.sh"),
+        "#!/bin/sh\nset -eu\nprintf '%s|%s|v2\\n' \"$APP_MODE\" \"$(cat /opt/dep.txt)\"\n",
+    )
+    .expect("update check.sh");
+    let b3 = run_build(&out3, &[]);
+    assert_eq!(b3["cache_hits"], 5, "expected 5/7 prefix cache hits: {b3}");
+    let sb3 = Sandbox::open(&out3).expect("open out3");
+    assert_eq!(
+        sb3.read_file("main", "/workspace/build_out.txt")
+            .expect("read v2"),
+        format!("prod|dep-{nonce}|v2\n").as_bytes()
+    );
+
+    // 4. Verify `ampul --json doctor --smoke`, `images`, and `cache` CLIs.
+    let doc = std::process::Command::new(bin)
+        .args(["--json", "doctor", "--smoke"])
+        .output()
+        .expect("doctor");
+    assert!(
+        doc.status.success(),
+        "doctor failed: {}",
+        String::from_utf8_lossy(&doc.stderr)
+    );
+    let doc_j: serde_json::Value = serde_json::from_slice(&doc.stdout).expect("doctor json");
+    assert_eq!(doc_j["ready"], true);
+    assert_eq!(doc_j["smoke"]["ok"], true);
+
+    let imgs = std::process::Command::new(bin)
+        .args(["--json", "images"])
+        .output()
+        .expect("images");
+    assert!(imgs.status.success());
+    let imgs_j: serde_json::Value = serde_json::from_slice(&imgs.stdout).expect("images json");
+    assert!(!imgs_j.as_array().expect("images array").is_empty());
+
+    eprintln!(
+        "AMPULFILE BUILD: cold={} ms, full-cache-hit={hit_ms:.1} ms (7/7), incremental-rebuild={} ms (5/7 cached)",
+        b1["total_ms"], b3["total_ms"]
+    );
+}
+
+#[test]
+fn microvm_mcp_v4_write_file_parallel_exec_and_gc() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    if !require_or_skip() {
+        return;
+    }
+
+    let td = TempDir::new().expect("td");
+    let amp = td.path().join("mcp_v4.amp");
+    let bin = env!("CARGO_BIN_EXE_ampul");
+
+    let mut child = Command::new(bin)
+        .args(["mcp", amp.to_str().expect("amp"), "--image", "alpine:3.21"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn mcp");
+
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let mut id = 1u64;
+    let mut call = |name: &str, args: serde_json::Value| -> serde_json::Value {
+        let req = serde_json::json!({
+            "jsonrpc":"2.0","id":id,"method":"tools/call",
+            "params":{"name":name,"arguments":args}
+        });
+        id += 1;
+        writeln!(stdin, "{req}").expect("write");
+        stdin.flush().expect("flush");
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read");
+        let resp: serde_json::Value = serde_json::from_str(&line).expect("json");
+        let res = &resp["result"];
+        assert_eq!(res["isError"], false, "tool {name} failed: {res}");
+        serde_json::from_str(res["content"][0]["text"].as_str().expect("text")).expect("payload")
+    };
+
+    // 1. Write a script with quotes, backticks, `$`, and Unicode via sandbox_write_file (zero escaping!).
+    let script = "#!/bin/sh\ncat <<'EOF'\nhello 'world' `ok` $RAW 🚀\nEOF\n";
+    let wf = call(
+        "sandbox_write_file",
+        serde_json::json!({
+            "path": "/workspace/hello.sh",
+            "content": script,
+            "mode": "0755"
+        }),
+    );
+    assert_eq!(wf["mode"], "0755");
+
+    // 2. Run 3 branches in parallel via sandbox_parallel_exec!
+    let par = call(
+        "sandbox_parallel_exec",
+        serde_json::json!({
+            "from": "main",
+            "tasks": [
+                {"branch": "try-1", "command": "/workspace/hello.sh && echo 1 > /workspace/res.txt"},
+                {"branch": "try-2", "command": "/workspace/hello.sh && echo 2 > /workspace/res.txt"},
+                {"branch": "try-3", "command": "/workspace/hello.sh && exit 1"}
+            ]
+        }),
+    );
+    let results = par["results"].as_array().expect("results");
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0]["exit_code"], 0);
+    assert_eq!(results[1]["exit_code"], 0);
+    assert_eq!(results[2]["exit_code"], 1);
+    assert!(
+        results[0]["stdout"]
+            .as_str()
+            .expect("out")
+            .contains("hello 'world' `ok` $RAW 🚀")
+    );
+
+    // 3. Call sandbox_gc cleanly.
+    let gc = call("sandbox_gc", serde_json::json!({}));
+    assert!(gc["bytes_after"].as_u64().unwrap_or(0) > 0);
+
+    drop(stdin);
+    assert!(child.wait().expect("wait").success());
 }

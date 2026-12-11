@@ -92,6 +92,30 @@ class AmpulSandbox:
             raise AmpulError(proc.stderr.strip() or proc.stdout.strip() or f"init failed ({proc.returncode})")
         return cls(path, secrets=secrets, ampul_bin=ampul_bin)
 
+    @classmethod
+    def build(
+        cls,
+        output: str | os.PathLike[str],
+        *,
+        ampulfile: Optional[str | os.PathLike[str]] = None,
+        context: str | os.PathLike[str] = ".",
+        no_cache: bool = False,
+        secrets: Sequence[str] = (),
+        ampul_bin: str = "ampul",
+    ) -> dict[str, Any]:
+        """Build a `.amp` archive from a declarative `Ampulfile` with layer caching."""
+        cmd = [ampul_bin, "--json", "build", str(output), "--context", str(context)]
+        if ampulfile is not None:
+            cmd.extend(["--file", str(ampulfile)])
+        if no_cache:
+            cmd.append("--no-cache")
+        for s in secrets:
+            cmd.extend(["--secret", s])
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        if proc.returncode != 0:
+            raise AmpulError(proc.stderr.strip() or proc.stdout.strip() or f"build failed ({proc.returncode})")
+        return json.loads(proc.stdout)
+
     def open(self) -> "AmpulSandbox":
         if self._proc is not None and self._proc.poll() is None:
             return self
@@ -117,7 +141,7 @@ class AmpulSandbox:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "ampul-python", "version": "0.3.0"},
+                "clientInfo": {"name": "ampul-python", "version": "0.4.0"},
             },
         )
         self._notify("notifications/initialized")
@@ -230,6 +254,36 @@ class AmpulSandbox:
     def branches(self) -> dict[str, Any]:
         """List all branches and the active branch (< 1 ms)."""
         return self._call_tool("sandbox_branches", {})
+
+    def write_file(
+        self,
+        path: str,
+        content: str,
+        *,
+        mode: str = "0644",
+        note: str = "",
+    ) -> dict[str, Any]:
+        """Atomically write a file into the active branch offline (< 1 ms, zero shell escaping)."""
+        return self._call_tool(
+            "sandbox_write_file",
+            {"path": path, "content": content, "mode": mode, "note": note},
+        )
+
+    def parallel_exec(
+        self,
+        tasks: Sequence[Mapping[str, Any]],
+        *,
+        from_ref: str = "HEAD",
+    ) -> dict[str, Any]:
+        """Fork multiple branches and run commands concurrently across parallel MicroVMs."""
+        return self._call_tool(
+            "sandbox_parallel_exec",
+            {"from": from_ref, "tasks": [dict(t) for t in tasks]},
+        )
+
+    def gc(self) -> dict[str, Any]:
+        """Mark-and-sweep unreachable snapshots/chunks and VACUUM `.amp`."""
+        return self._call_tool("sandbox_gc", {})
 
     def _ensure_open(self) -> subprocess.Popen[str]:
         if self._proc is None or self._proc.poll() is not None:

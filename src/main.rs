@@ -7,8 +7,9 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
 use ampul::{
-    ApplyAction, Arch, DiffItem, EntryKind, Error, NetworkPolicy, Policy, Result, RunOptions,
-    Sandbox, SandboxSession, SecretName, SecretValue, SessionOptions, hex_encode, oci, vm,
+    Ampulfile, ApplyAction, Arch, BuildOptions, DiffItem, EntryKind, Error, NetworkPolicy,
+    ParallelTask, Policy, Result, RunOptions, Sandbox, SandboxSession, SecretName, SecretValue,
+    SessionOptions, build_ampulfile, hex_encode, oci, vm,
 };
 
 #[derive(Parser)]
@@ -315,6 +316,104 @@ enum Cmd {
         workdir: Option<String>,
         #[arg(long = "add-secret")]
         add_secrets: Vec<String>,
+        /// Persist non-secret environment variable (KEY=VALUE) in sandbox policy
+        #[arg(long = "env")]
+        envs: Vec<String>,
+        /// Remove a persisted policy environment variable by KEY
+        #[arg(long = "unset-env")]
+        unset_envs: Vec<String>,
+        /// Per-stream stdout/stderr capture cap in bytes (min 4096)
+        #[arg(long = "max-output")]
+        max_output: Option<u64>,
+        /// Default per-command timeout in milliseconds (0 clears the default)
+        #[arg(long = "default-timeout")]
+        default_timeout: Option<u64>,
+    },
+
+    /// Build a portable single-file `.amp` from a declarative `Ampulfile` with content-addressed layer caching
+    Build {
+        /// Output `.amp` file path
+        output: PathBuf,
+        /// Path to the Ampulfile (defaults to `<context>/Ampulfile`)
+        #[arg(short, long)]
+        file: Option<PathBuf>,
+        /// Build context directory for COPY instructions
+        #[arg(short, long, default_value = ".")]
+        context: PathBuf,
+        /// Target guest architecture (defaults to host arch)
+        #[arg(long)]
+        arch: Option<String>,
+        /// Ignore and bypass the build layer cache
+        #[arg(long)]
+        no_cache: bool,
+        /// Inject runtime secret(s) by NAME from host env for RUN steps (never cached or persisted)
+        #[arg(long = "secret")]
+        secrets: Vec<String>,
+        /// Optional path to save the intermediate `.amp` archive if a build step fails
+        #[arg(long)]
+        keep_failed: Option<PathBuf>,
+    },
+
+    /// Fork and execute multiple branches in parallel across concurrent hardware-isolated MicroVMs
+    Eval {
+        /// Path to the `.amp` sandbox file
+        file: PathBuf,
+        /// Source ref to fork each branch from
+        #[arg(long, default_value = "HEAD")]
+        from: String,
+        /// Branch task specification `BRANCH=COMMAND` (repeat `-b` for parallel fan-out)
+        #[arg(short = 'b', long = "branch-cmd", required = true)]
+        branch_cmds: Vec<String>,
+        /// Override guest working directory for all tasks
+        #[arg(short, long)]
+        workdir: Option<String>,
+        /// Non-secret environment variable (KEY=VALUE)
+        #[arg(short, long = "env")]
+        envs: Vec<String>,
+        /// Inject secret by env var NAME from host environment
+        #[arg(long = "secret")]
+        secrets: Vec<String>,
+        /// Per-task execution timeout in milliseconds
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Temporarily override network policy (none | host)
+        #[arg(long)]
+        network: Option<String>,
+    },
+
+    /// Export files from a snapshot into a deterministic `.tar.gz` archive (offline)
+    Export {
+        /// Path to the `.amp` sandbox file
+        file: PathBuf,
+        /// Output `.tar.gz` destination path
+        #[arg(long)]
+        to: PathBuf,
+        /// Optional guest path prefix (e.g. /workspace)
+        #[arg(long)]
+        from: Option<String>,
+        /// Source ref (defaults to HEAD)
+        #[arg(short, long = "ref", default_value = "HEAD")]
+        ref_spec: String,
+    },
+
+    /// Diagnose host hypervisor, libkrun/libkrunfw availability, and cache health
+    Doctor {
+        /// Boot a real throwaway Alpine MicroVM self-test to verify end-to-end execution
+        #[arg(long)]
+        smoke: bool,
+    },
+
+    /// List locally cached OCI base images (EROFS cache)
+    Images,
+
+    /// Inspect or prune the local `~/.ampul` cache (`trees/`, `build-cache/`, and optionally `images/`)
+    Cache {
+        /// Reclaim derived `trees/` (`prev.erofs`) and `build-cache/` entries
+        #[arg(long)]
+        prune: bool,
+        /// When paired with `--prune`, also remove cached OCI `base.erofs` images
+        #[arg(long)]
+        all: bool,
     },
 
     /// Run a Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio backed by a warm MicroVM
@@ -459,6 +558,7 @@ fn dispatch(cli: Cli) -> Result<u8> {
                 ram_mib: ram,
                 network: NetworkPolicy::parse(&network)?,
                 required_secrets,
+                ..Policy::default()
             };
             let sb = Sandbox::create_with_digest(&file, &image, &cached.digest, arch, &policy)?;
             let meta = sb.meta()?;
@@ -1288,6 +1388,10 @@ fn dispatch(cli: Cli) -> Result<u8> {
             network,
             workdir,
             add_secrets,
+            envs,
+            unset_envs,
+            max_output,
+            default_timeout,
         } => {
             let mut sb = Sandbox::open(&file)?;
             let mut policy = sb.meta()?.policy;
@@ -1315,6 +1419,23 @@ fn dispatch(cli: Cli) -> Result<u8> {
                     changed = true;
                 }
             }
+            for (k, v) in parse_env_pairs(&envs)? {
+                policy.env.insert(k, v);
+                changed = true;
+            }
+            for k in unset_envs {
+                if policy.env.remove(&k).is_some() {
+                    changed = true;
+                }
+            }
+            if let Some(m) = max_output {
+                policy.max_output_bytes = m;
+                changed = true;
+            }
+            if let Some(t) = default_timeout {
+                policy.default_timeout_ms = if t == 0 { None } else { Some(t) };
+                changed = true;
+            }
             if changed {
                 sb.update_policy(&policy)?;
             }
@@ -1323,17 +1444,373 @@ fn dispatch(cli: Cli) -> Result<u8> {
                 return Ok(0);
             }
             println!(
-                "vcpus={} ram={}MiB network={} workdir={} secrets=[{}]",
+                "vcpus={} ram={}MiB network={} workdir={} max_output={}B default_timeout={:?} env={} secrets=[{}]",
                 policy.vcpus,
                 policy.ram_mib,
                 policy.network.as_str(),
                 policy.workdir,
+                policy.max_output_bytes,
+                policy.default_timeout_ms,
+                policy.env.len(),
                 policy
                     .required_secrets
                     .iter()
                     .map(SecretName::as_str)
                     .collect::<Vec<_>>()
                     .join(", ")
+            );
+            Ok(0)
+        }
+        Cmd::Build {
+            output,
+            file,
+            context,
+            arch,
+            no_cache,
+            secrets,
+            keep_failed,
+        } => {
+            let ampulfile_path = file.unwrap_or_else(|| context.join("Ampulfile"));
+            let raw = std::fs::read_to_string(&ampulfile_path).map_err(|e| {
+                Error::Io(std::io::Error::new(
+                    e.kind(),
+                    format!("failed to read '{}': {e}", ampulfile_path.display()),
+                ))
+            })?;
+            let parsed = Ampulfile::parse(&raw)?;
+            let arch = match arch {
+                Some(a) => Some(Arch::parse(&a)?),
+                None => None,
+            };
+            let secret_map = resolve_secret_map(&secrets)?;
+            let opts = BuildOptions {
+                arch,
+                no_cache,
+                secrets: secret_map,
+                keep_failed,
+            };
+            let report = build_ampulfile(&parsed, &context, &output, &opts)?;
+            if json_mode {
+                emit_json(&serde_json::to_value(&report)?)?;
+                return Ok(0);
+            }
+            for step in &report.steps {
+                let tag = if step.cached { "CACHED" } else { "BUILT " };
+                let snap = step
+                    .snapshot_id
+                    .as_deref()
+                    .map(|s| format!(" [{s}]"))
+                    .unwrap_or_default();
+                println!(
+                    "  [{}/{}] {} ({:>4}ms){}  {}",
+                    step.index,
+                    report.steps.len(),
+                    tag,
+                    step.duration_ms,
+                    snap,
+                    step.instruction
+                );
+            }
+            println!(
+                "built {} ({} @ {}, {} steps, {} cached, {} ms)",
+                report.output_path,
+                report.image_ref,
+                report.image_digest,
+                report.steps.len(),
+                report.cache_hits,
+                report.total_ms
+            );
+            Ok(0)
+        }
+        Cmd::Eval {
+            file,
+            from,
+            branch_cmds,
+            workdir,
+            envs,
+            secrets,
+            timeout,
+            network,
+        } => {
+            let mut sb = Sandbox::open(&file)?;
+            let env_map = parse_env_pairs(&envs)?;
+            let secret_map = resolve_secret_map(&secrets)?;
+            let network_override = match network {
+                Some(n) => Some(NetworkPolicy::parse(&n)?),
+                None => None,
+            };
+            let mut tasks = Vec::with_capacity(branch_cmds.len());
+            for raw in &branch_cmds {
+                let (b, cmd) = raw.split_once('=').ok_or_else(|| {
+                    Error::InvalidPolicy(format!(
+                        "-b/--branch-cmd expects BRANCH=COMMAND, got '{raw}'"
+                    ))
+                })?;
+                tasks.push(ParallelTask {
+                    branch: b.trim().to_string(),
+                    command: vec!["sh".into(), "-c".into(), cmd.to_string()],
+                    workdir: workdir.clone(),
+                    env: env_map.clone(),
+                    secrets: secret_map.clone(),
+                    timeout_ms: timeout,
+                    network_override,
+                    note: format!("eval {b}"),
+                });
+            }
+            let started = std::time::Instant::now();
+            let results = sb.run_parallel(&from, &tasks)?;
+            let wall_ms = started.elapsed().as_millis() as u64;
+            let all_ok = results
+                .iter()
+                .all(|r| r.error.is_none() && r.output.as_ref().is_some_and(|o| o.exit_code == 0));
+            if json_mode {
+                let items: Vec<Value> = results
+                    .iter()
+                    .map(|r| match &r.output {
+                        Some(o) => json!({
+                            "branch": r.branch,
+                            "snapshot_id": o.snapshot.full_id(),
+                            "short_id": o.snapshot.short_id(),
+                            "exit_code": o.exit_code,
+                            "duration_ms": o.duration_ms,
+                            "delta_tar_bytes": o.delta_tar_bytes,
+                            "stdout": String::from_utf8_lossy(&o.stdout),
+                            "stderr": String::from_utf8_lossy(&o.stderr),
+                            "error": Value::Null,
+                        }),
+                        None => json!({
+                            "branch": r.branch,
+                            "error": r.error,
+                        }),
+                    })
+                    .collect();
+                emit_json(&json!({
+                    "from": from,
+                    "wall_ms": wall_ms,
+                    "all_ok": all_ok,
+                    "results": items,
+                }))?;
+                return Ok(if all_ok { 0 } else { 1 });
+            }
+            for r in &results {
+                match &r.output {
+                    Some(o) => {
+                        println!(
+                            "[{}] {}  exit={}  {}ms  delta={}B",
+                            r.branch,
+                            o.snapshot.short_id(),
+                            o.exit_code,
+                            o.duration_ms,
+                            o.delta_tar_bytes
+                        );
+                        if !o.stdout.is_empty() {
+                            print!("{}", String::from_utf8_lossy(&o.stdout));
+                            if !o.stdout.ends_with(b"\n") {
+                                println!();
+                            }
+                        }
+                        if !o.stderr.is_empty() {
+                            eprint!("{}", String::from_utf8_lossy(&o.stderr));
+                            if !o.stderr.ends_with(b"\n") {
+                                eprintln!();
+                            }
+                        }
+                    }
+                    None => {
+                        println!(
+                            "[{}] ERROR: {}",
+                            r.branch,
+                            r.error.as_deref().unwrap_or("unknown error")
+                        );
+                    }
+                }
+            }
+            println!(
+                "evaluated {} branches in parallel ({wall_ms} ms wall clock)",
+                results.len()
+            );
+            Ok(if all_ok { 0 } else { 1 })
+        }
+        Cmd::Export {
+            file,
+            to,
+            from,
+            ref_spec,
+        } => {
+            let sb = Sandbox::open(&file)?;
+            let count = sb.export_tar_gz(&ref_spec, from.as_deref(), &to)?;
+            let bytes = std::fs::metadata(&to).map(|m| m.len()).unwrap_or(0);
+            if json_mode {
+                emit_json(&json!({
+                    "ref": ref_spec,
+                    "from": from,
+                    "to": to.display().to_string(),
+                    "entries": count,
+                    "bytes": bytes,
+                }))?;
+                return Ok(0);
+            }
+            println!("exported {count} entries ({bytes} B) -> {}", to.display());
+            Ok(0)
+        }
+        Cmd::Doctor { smoke } => {
+            let diag = vm::diagnose_host();
+            let cache = oci::cache_summary()?;
+            let mut smoke_result: Option<(bool, String, u64)> = None;
+            if smoke {
+                let t0 = std::time::Instant::now();
+                let res = {
+                    let tmp = std::env::temp_dir()
+                        .join(format!("ampul-doctor-{}.amp", std::process::id()));
+                    let _ = std::fs::remove_file(&tmp);
+                    let run_res = (|| -> Result<String> {
+                        let mut sb = Sandbox::create(&tmp, "alpine:3.21", Policy::default())?;
+                        let out = sb.run(["uname", "-srm"])?;
+                        if out.exit_code != 0 {
+                            return Err(Error::Vm(format!(
+                                "smoke command exited {}",
+                                out.exit_code
+                            )));
+                        }
+                        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+                    })();
+                    let _ = std::fs::remove_file(&tmp);
+                    let _ = std::fs::remove_file(format!("{}-wal", tmp.display()));
+                    let _ = std::fs::remove_file(format!("{}-shm", tmp.display()));
+                    run_res
+                };
+                let ms = t0.elapsed().as_millis() as u64;
+                smoke_result = Some(match res {
+                    Ok(uname) => (true, uname, ms),
+                    Err(e) => (false, e.to_string(), ms),
+                });
+            }
+            let ready = diag.libkrun_loadable
+                && diag.hypervisor_ready
+                && smoke_result.as_ref().is_none_or(|(ok, _, _)| *ok);
+            if json_mode {
+                emit_json(&json!({
+                    "ready": ready,
+                    "host": diag,
+                    "cache": cache,
+                    "smoke": smoke_result.as_ref().map(|(ok, detail, ms)| json!({
+                        "ok": ok,
+                        "detail": detail,
+                        "duration_ms": ms,
+                    })),
+                }))?;
+                return Ok(if ready { 0 } else { 1 });
+            }
+            println!("os / arch:    {} / {}", diag.os, diag.arch);
+            println!(
+                "libkrun:      {} ({})",
+                diag.libkrun_path.as_deref().unwrap_or("NOT FOUND"),
+                if diag.libkrun_loadable {
+                    "loadable"
+                } else {
+                    "unavailable"
+                }
+            );
+            println!(
+                "libkrunfw:    {}",
+                diag.libkrunfw_path
+                    .as_deref()
+                    .unwrap_or("(bundled / system)")
+            );
+            println!(
+                "hypervisor:   {} ({})",
+                if diag.hypervisor_ready {
+                    "OK"
+                } else {
+                    "NOT READY"
+                },
+                diag.hypervisor_detail
+            );
+            println!(
+                "cache:        {} ({} images = {:.1} MiB, {} trees = {:.1} MiB, {} build = {:.1} MiB)",
+                cache.cache_dir,
+                cache.images_count,
+                cache.images_bytes as f64 / (1024.0 * 1024.0),
+                cache.trees_count,
+                cache.trees_bytes as f64 / (1024.0 * 1024.0),
+                cache.build_cache_count,
+                cache.build_cache_bytes as f64 / (1024.0 * 1024.0),
+            );
+            if let Some((ok, detail, ms)) = smoke_result {
+                println!(
+                    "smoke VM:     {} ({ms} ms) — {detail}",
+                    if ok { "PASS" } else { "FAIL" }
+                );
+            }
+            Ok(if ready { 0 } else { 1 })
+        }
+        Cmd::Images => {
+            let imgs = oci::list_cached_images()?;
+            if json_mode {
+                emit_json(&serde_json::to_value(&imgs)?)?;
+                return Ok(0);
+            }
+            if imgs.is_empty() {
+                println!("(no cached OCI images)");
+                return Ok(0);
+            }
+            for img in &imgs {
+                let tags = if img.tags.is_empty() {
+                    "<untagged>".to_string()
+                } else {
+                    img.tags.join(", ")
+                };
+                println!(
+                    "{:20}  {:>8.2} MiB  env={:<2}  wd={:<12}  {}",
+                    &img.digest[..19],
+                    img.erofs_bytes as f64 / (1024.0 * 1024.0),
+                    img.env_count,
+                    img.workdir.as_deref().unwrap_or("/"),
+                    tags
+                );
+            }
+            Ok(0)
+        }
+        Cmd::Cache { prune, all } => {
+            if prune {
+                let rep = oci::prune_cache(all)?;
+                if json_mode {
+                    emit_json(&serde_json::to_value(&rep)?)?;
+                    return Ok(0);
+                }
+                println!(
+                    "pruned {} trees, {} build-cache entries, {} images (reclaimed {:.2} MiB)",
+                    rep.trees_removed,
+                    rep.build_cache_removed,
+                    rep.images_removed,
+                    rep.bytes_reclaimed as f64 / (1024.0 * 1024.0)
+                );
+                return Ok(0);
+            }
+            let sum = oci::cache_summary()?;
+            if json_mode {
+                emit_json(&serde_json::to_value(&sum)?)?;
+                return Ok(0);
+            }
+            println!("cache dir:    {}", sum.cache_dir);
+            println!(
+                "images:       {} ({:.2} MiB)",
+                sum.images_count,
+                sum.images_bytes as f64 / (1024.0 * 1024.0)
+            );
+            println!(
+                "trees:        {} ({:.2} MiB)",
+                sum.trees_count,
+                sum.trees_bytes as f64 / (1024.0 * 1024.0)
+            );
+            println!(
+                "build-cache:  {} ({:.2} MiB)",
+                sum.build_cache_count,
+                sum.build_cache_bytes as f64 / (1024.0 * 1024.0)
+            );
+            println!(
+                "total:        {:.2} MiB",
+                sum.total_bytes as f64 / (1024.0 * 1024.0)
             );
             Ok(0)
         }
@@ -1346,6 +1823,9 @@ fn policy_to_json(policy: &Policy) -> Value {
         "ram_mib": policy.ram_mib,
         "network": policy.network.as_str(),
         "workdir": policy.workdir,
+        "env": policy.env,
+        "max_output_bytes": policy.max_output_bytes,
+        "default_timeout_ms": policy.default_timeout_ms,
         "required_secrets": policy
             .required_secrets
             .iter()
@@ -1774,6 +2254,122 @@ fn handle_mcp_tool(
             Ok(apply_ops_to_json(&ops, target, dry_run))
         }
         "sandbox_branches" => branches_to_json(sess.sandbox()),
+        "sandbox_write_file" => {
+            let path = args.get("path").and_then(Value::as_str).ok_or_else(|| {
+                Error::InvalidPolicy("sandbox_write_file requires 'path' string".into())
+            })?;
+            let content = args.get("content").and_then(Value::as_str).ok_or_else(|| {
+                Error::InvalidPolicy("sandbox_write_file requires 'content' string".into())
+            })?;
+            let mode = match args.get("mode") {
+                Some(Value::String(s)) => u32::from_str_radix(s.trim_start_matches("0o"), 8)
+                    .map_err(|_| Error::InvalidPolicy(format!("invalid octal mode '{s}'")))?,
+                Some(Value::Number(n)) => n.as_u64().unwrap_or(0o644) as u32,
+                _ => 0o644,
+            };
+            let note = args.get("note").and_then(Value::as_str).unwrap_or("");
+            let snap = sess.write_file(path, content.as_bytes(), mode, note)?;
+            Ok(json!({
+                "snapshot_id": snap.full_id(),
+                "short_id": snap.short_id(),
+                "branch": sess.branch(),
+                "path": path,
+                "bytes": content.len(),
+                "mode": format!("{mode:04o}"),
+            }))
+        }
+        "sandbox_parallel_exec" => {
+            let from = args.get("from").and_then(Value::as_str).unwrap_or("HEAD");
+            let arr = args.get("tasks").and_then(Value::as_array).ok_or_else(|| {
+                Error::InvalidPolicy("sandbox_parallel_exec requires 'tasks' array".into())
+            })?;
+            let mut tasks = Vec::with_capacity(arr.len());
+            for item in arr {
+                let branch = item
+                    .get("branch")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        Error::InvalidPolicy("each parallel task requires 'branch' string".into())
+                    })?
+                    .to_string();
+                let cmd = item
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        Error::InvalidPolicy("each parallel task requires 'command' string".into())
+                    })?
+                    .to_string();
+                let workdir = item
+                    .get("workdir")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let timeout_ms = item.get("timeout_ms").and_then(Value::as_u64);
+                let note = item
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let mut env = BTreeMap::new();
+                if let Some(obj) = item.get("env").and_then(Value::as_object) {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            env.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+                tasks.push(ParallelTask {
+                    branch,
+                    command: vec!["sh".into(), "-c".into(), cmd],
+                    workdir,
+                    env,
+                    secrets: default_secrets.clone(),
+                    timeout_ms,
+                    network_override: None,
+                    note,
+                });
+            }
+            let started = std::time::Instant::now();
+            let results = sess.run_parallel(from, &tasks)?;
+            let wall_ms = started.elapsed().as_millis() as u64;
+            let items: Vec<Value> = results
+                .into_iter()
+                .map(|r| match r.output {
+                    Some(o) => json!({
+                        "branch": r.branch,
+                        "snapshot_id": o.snapshot.full_id(),
+                        "short_id": o.snapshot.short_id(),
+                        "exit_code": o.exit_code,
+                        "duration_ms": o.duration_ms,
+                        "delta_tar_bytes": o.delta_tar_bytes,
+                        "stdout": String::from_utf8_lossy(&o.stdout),
+                        "stderr": String::from_utf8_lossy(&o.stderr),
+                        "error": Value::Null,
+                    }),
+                    None => json!({
+                        "branch": r.branch,
+                        "error": r.error,
+                    }),
+                })
+                .collect();
+            Ok(json!({
+                "from": from,
+                "wall_ms": wall_ms,
+                "results": items,
+            }))
+        }
+        "sandbox_gc" => {
+            let r = sess.gc()?;
+            let saved = r.bytes_before.saturating_sub(r.bytes_after);
+            Ok(json!({
+                "snapshots_removed": r.snapshots_removed,
+                "trees_removed": r.trees_removed,
+                "manifests_removed": r.manifests_removed,
+                "chunks_removed": r.chunks_removed,
+                "bytes_before": r.bytes_before,
+                "bytes_after": r.bytes_after,
+                "bytes_reclaimed": saved,
+            }))
+        }
         other => Err(Error::InvalidPolicy(format!("unknown MCP tool: '{other}'"))),
     }
 }
@@ -1893,6 +2489,54 @@ fn mcp_tool_definitions() -> Value {
         {
             "name": "sandbox_branches",
             "description": "List all branches and the active branch in the `.amp` DAG (< 1 ms).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {}
+            }
+        },
+        {
+            "name": "sandbox_write_file",
+            "description": "Atomically write a file directly into the active branch offline (< 1 ms, zero shell escaping, zero VM boot).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Guest file path (e.g. /workspace/app.py)" },
+                    "content": { "type": "string", "description": "Exact UTF-8 file contents to write" },
+                    "mode": { "type": "string", "description": "Optional Unix octal mode (e.g. '0755', default '0644')" },
+                    "note": { "type": "string", "description": "Optional note attached to the committed snapshot" }
+                },
+                "required": ["path", "content"]
+            }
+        },
+        {
+            "name": "sandbox_parallel_exec",
+            "description": "Fork multiple branches from a ref and run commands concurrently across parallel hardware-isolated MicroVMs (Best-of-N AI Agent tree search).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "from": { "type": "string", "description": "Base ref to fork every branch from (default: HEAD)" },
+                    "tasks": {
+                        "type": "array",
+                        "description": "List of branch execution tasks to run concurrently",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "branch": { "type": "string", "description": "New branch name for this isolated run" },
+                                "command": { "type": "string", "description": "Shell command executed via `sh -c <command>`" },
+                                "workdir": { "type": "string", "description": "Optional guest working directory override" },
+                                "timeout_ms": { "type": "integer", "description": "Optional timeout in milliseconds" },
+                                "note": { "type": "string", "description": "Optional snapshot note" }
+                            },
+                            "required": ["branch", "command"]
+                        }
+                    }
+                },
+                "required": ["tasks"]
+            }
+        },
+        {
+            "name": "sandbox_gc",
+            "description": "Mark-and-sweep unreachable snapshots, trees, and chunks, then VACUUM `.amp` to reclaim disk space.",
             "inputSchema": {
                 "type": "object",
                 "properties": {}

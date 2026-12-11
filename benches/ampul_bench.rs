@@ -291,6 +291,35 @@ fn main() {
             shmem_kib, erofs_build_boot_ms, erofs_hit_ms
         );
 
+        // Parallel 4-branch MicroVM fan-out benchmark (Best-of-4 AI Agent evaluation)
+        let par_amp = td.path().join("par4_bench.amp");
+        let mut psb = Sandbox::create(&par_amp, "alpine:3.21", Policy::default()).expect("par4");
+        let par_tasks: Vec<ampul::ParallelTask> = (1..=4)
+            .map(|i| ampul::ParallelTask {
+                branch: format!("b{i}"),
+                command: vec![
+                    "sh".into(),
+                    "-ec".into(),
+                    format!("echo out-{i} > /tmp/p_{i}.txt && echo ok-{i}"),
+                ],
+                workdir: None,
+                env: std::collections::BTreeMap::new(),
+                secrets: std::collections::BTreeMap::new(),
+                timeout_ms: Some(15_000),
+                network_override: None,
+                note: String::new(),
+            })
+            .collect();
+        let t_par = Instant::now();
+        let par_res = psb.run_parallel("main", &par_tasks).expect("run_parallel");
+        let par_wall_ms = t_par.elapsed().as_secs_f64() * 1000.0;
+        assert!(par_res.iter().all(|r| r.error.is_none()));
+        println!(
+            "  parallel 4-branch MicroVM fan-out (`run_parallel`): wall={:.1} ms ({:.1} ms effective/branch)",
+            par_wall_ms,
+            par_wall_ms / 4.0
+        );
+
         // In-VM tmpfs memory-speed write benchmark (64 MiB sequential write + read)
         let io_out = sb
             .run([

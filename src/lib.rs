@@ -5,21 +5,43 @@ pub mod store;
 pub mod tree;
 pub mod vm;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 pub use error::{Error, Result};
-pub use oci::{CachedImage, ImageConfig, ImageRef};
+pub use oci::{CacheSummary, CachedImage, CachedImageInfo, ImageConfig, ImageRef, PruneReport};
 pub use store::{
-    Arch, Branch, CommitParams, GcReport, MergeOutcome, Meta, NetworkPolicy, Policy, Snapshot,
-    SnapshotChange, Store, StoreStats, VerifyReport,
+    Arch, Branch, CommitParams, DEFAULT_MAX_OUTPUT_BYTES, GcReport, MergeOutcome, Meta,
+    NetworkPolicy, Policy, Snapshot, SnapshotChange, Store, StoreStats, VerifyReport,
 };
 pub use tree::{
     ApplyAction, ApplyOp, CanonicalPath, DeltaTree, DiffItem, DiffKind, EntryKind, Hash32,
     OciDigest, SecretName, SecretValue, SnapshotId, StreamingScrubber, TreeEntry, hex_encode,
     scrub_secrets,
 };
-pub use vm::{RunOptions, SessionOptions};
+pub use vm::{DoctorReport, RunOptions, SessionOptions};
+
+/// Task definition for `Sandbox::run_parallel` (parallel multi-branch hardware MicroVM fan-out).
+#[derive(Clone, Debug)]
+pub struct ParallelTask {
+    pub branch: String,
+    pub command: Vec<String>,
+    pub workdir: Option<String>,
+    pub env: BTreeMap<String, String>,
+    pub secrets: BTreeMap<SecretName, SecretValue>,
+    pub timeout_ms: Option<u64>,
+    pub network_override: Option<NetworkPolicy>,
+    pub note: String,
+}
+
+/// Outcome of one branch task in `Sandbox::run_parallel`.
+#[derive(Clone, Debug)]
+pub struct ParallelTaskResult {
+    pub branch: String,
+    pub output: Option<RunOutput>,
+    pub error: Option<String>,
+}
 
 /// Result of executing a command inside a hardware-isolated MicroVM.
 #[derive(Clone, Debug)]
@@ -191,6 +213,171 @@ impl Sandbox {
         )
     }
 
+    /// Export files from `from_ref` (optionally scoped under `guest_prefix`) into a deterministic
+    /// gzip-compressed tarball (`.tar.gz`) written atomically to `dest`.
+    pub fn export_tar_gz(
+        &self,
+        from_ref: &str,
+        guest_prefix: Option<&str>,
+        dest: impl AsRef<Path>,
+    ) -> Result<usize> {
+        let prefix = match guest_prefix {
+            Some(p) if !p.trim_matches('/').is_empty() => Some(CanonicalPath::parse(p)?),
+            _ => None,
+        };
+        self.store
+            .export_tar_gz(from_ref, prefix.as_ref(), dest.as_ref())
+    }
+
+    /// Atomically write one file directly into the `.amp` delta tree offline (< 1ms, zero VM boot,
+    /// zero shell escaping).
+    pub fn write_file(
+        &mut self,
+        guest_path: &str,
+        content: &[u8],
+        mode: u32,
+        branch: Option<&str>,
+        note: &str,
+    ) -> Result<Snapshot> {
+        self.write_files(&[(guest_path, content, mode)], branch, note)
+    }
+
+    /// Atomically write multiple files into the `.amp` delta tree in a single offline ACID commit.
+    pub fn write_files(
+        &mut self,
+        files: &[(&str, &[u8], u32)],
+        branch: Option<&str>,
+        note: &str,
+    ) -> Result<Snapshot> {
+        if files.is_empty() {
+            return Err(Error::InvalidPath(
+                "write_files requires at least one file".into(),
+            ));
+        }
+        let meta = self.store.meta()?;
+        let target_branch = branch.map(str::to_string).unwrap_or(meta.active_branch);
+        let mut parsed = Vec::with_capacity(files.len());
+        let mut cmd = vec!["write_file".to_string()];
+        for &(p, data, mode) in files {
+            let cp = CanonicalPath::parse(p)?;
+            cmd.push(cp.guest_abs());
+            parsed.push((cp, data, mode & 0o7777));
+        }
+
+        self.store.commit_with(
+            CommitParams {
+                branch: target_branch,
+                command: cmd,
+                workdir: meta.policy.workdir,
+                exit_code: Some(0),
+                duration_ms: 0,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                note: note.to_string(),
+            },
+            |blobs, parent| {
+                let mut tree = parent.clone();
+                for (cp, data, mode) in &parsed {
+                    ensure_parent_dirs(&mut tree, cp)?;
+                    let (sz, hash) = blobs.put_file(data)?;
+                    let effective_mode = if *mode == 0 { 0o644 } else { *mode };
+                    tree.insert(cp.clone(), TreeEntry::file(effective_mode, 0, 0, sz, hash));
+                }
+                Ok(tree)
+            },
+        )
+    }
+
+    /// Fork N branches from `from_ref` and execute all tasks concurrently across N parallel
+    /// hardware-isolated MicroVMs committing atomically to this single `.amp` SQLite WAL archive.
+    pub fn run_parallel(
+        &mut self,
+        from_ref: &str,
+        tasks: &[ParallelTask],
+    ) -> Result<Vec<ParallelTaskResult>> {
+        if tasks.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut seen = BTreeSet::new();
+        for t in tasks {
+            if !seen.insert(t.branch.as_str()) {
+                return Err(Error::InvalidPolicy(format!(
+                    "duplicate branch '{}' in run_parallel",
+                    t.branch
+                )));
+            }
+            if t.command.is_empty() {
+                return Err(Error::Vm(format!(
+                    "parallel task for branch '{}' has empty command",
+                    t.branch
+                )));
+            }
+        }
+
+        let meta = self.store.meta()?;
+        // Pre-warm base EROFS once before spawning concurrent worker threads.
+        let _ = oci::ensure_cached_image(&meta.image_ref, &meta.image_digest, meta.arch)?;
+
+        // Fork all requested branches upfront inside SQLite (< 1 ms total) before booting VMs.
+        for t in tasks {
+            self.store.fork(&t.branch, Some(from_ref))?;
+        }
+        self.store.checkpoint()?;
+
+        let amp_path = self.path.clone();
+        let results: Vec<ParallelTaskResult> = std::thread::scope(|scope| {
+            let handles: Vec<_> = tasks
+                .iter()
+                .map(|task| {
+                    let p = amp_path.clone();
+                    scope.spawn(move || {
+                        let branch = task.branch.clone();
+                        let res = (|| -> Result<RunOutput> {
+                            let mut sb = Sandbox::open(&p)?;
+                            let opts = RunOptions {
+                                workdir: task.workdir.clone(),
+                                env: task.env.clone(),
+                                secrets: task.secrets.clone(),
+                                timeout_ms: task.timeout_ms,
+                                branch: Some(branch.clone()),
+                                note: task.note.clone(),
+                                network_override: task.network_override,
+                            };
+                            sb.run_with(&task.command, &opts)
+                        })();
+                        match res {
+                            Ok(output) => ParallelTaskResult {
+                                branch,
+                                output: Some(output),
+                                error: None,
+                            },
+                            Err(e) => ParallelTaskResult {
+                                branch,
+                                output: None,
+                                error: Some(e.to_string()),
+                            },
+                        }
+                    })
+                })
+                .collect();
+
+            handles
+                .into_iter()
+                .map(|h| match h.join() {
+                    Ok(r) => r,
+                    Err(_) => ParallelTaskResult {
+                        branch: String::new(),
+                        output: None,
+                        error: Some("parallel worker thread panicked".into()),
+                    },
+                })
+                .collect()
+        });
+
+        self.store.checkpoint()?;
+        Ok(results)
+    }
+
     /// Copy a host file or directory into the `.amp` delta tree offline (zero VM boots) and commit
     /// an atomic ACID snapshot. Never persists the host source path into `.amp`.
     pub fn put_path(
@@ -285,7 +472,7 @@ impl Sandbox {
         // Resolve immutable OCI base image automatically by content-addressed digest.
         let base_erofs = oci::ensure_cached_image(&meta.image_ref, &meta.image_digest, meta.arch)?;
         let image_cfg = oci::load_cached_config(&meta.image_digest);
-        let effective_opts = with_image_env(opts, &image_cfg);
+        let effective_opts = with_effective_opts(opts, &image_cfg, &meta.policy);
 
         let parent_tree = self.store.tree_for_ref(&branch)?;
         let outcome = vm::run_in_microvm(
@@ -383,7 +570,7 @@ impl Sandbox {
 
         let base_erofs = oci::ensure_cached_image(&meta.image_ref, &meta.image_digest, meta.arch)?;
         let image_cfg = oci::load_cached_config(&meta.image_digest);
-        let effective_opts = with_image_env(opts, &image_cfg);
+        let effective_opts = with_effective_opts(opts, &image_cfg, &meta.policy);
         let parent_tree = self.store.tree_for_ref(&branch)?;
         let outcome = vm::run_in_microvm_streaming(
             &base_erofs,
@@ -465,7 +652,7 @@ impl Sandbox {
 
         let base_erofs = oci::ensure_cached_image(&meta.image_ref, &meta.image_digest, meta.arch)?;
         let image_cfg = oci::load_cached_config(&meta.image_digest);
-        let effective_opts = with_image_env(opts, &image_cfg);
+        let effective_opts = with_effective_opts(opts, &image_cfg, &meta.policy);
         let parent_tree = self.store.tree_for_ref(&branch)?;
         let outcome = vm::run_interactive_shell(
             &base_erofs,
@@ -694,6 +881,37 @@ impl SandboxSession<'_> {
         self.sandbox.delete_branch(branch)
     }
 
+    /// Write a file directly into the session's active branch offline (< 1ms, zero shell escaping)
+    /// and schedule the warm VM to refresh cleanly on the next `run`.
+    pub fn write_file(
+        &mut self,
+        guest_path: &str,
+        content: &[u8],
+        mode: u32,
+        note: &str,
+    ) -> Result<Snapshot> {
+        let branch = self.branch.clone();
+        let snap = self
+            .sandbox
+            .write_file(guest_path, content, mode, Some(&branch), note)?;
+        self.recycle_to_pending();
+        Ok(snap)
+    }
+
+    /// Mark-and-sweep unreachable snapshots/trees/chunks and `VACUUM` `.amp`.
+    pub fn gc(&mut self) -> Result<GcReport> {
+        self.sandbox.gc()
+    }
+
+    /// Fork and execute multiple branches concurrently across parallel hardware MicroVMs.
+    pub fn run_parallel(
+        &mut self,
+        from_ref: &str,
+        tasks: &[ParallelTask],
+    ) -> Result<Vec<ParallelTaskResult>> {
+        self.sandbox.run_parallel(from_ref, tasks)
+    }
+
     /// Reset a closed or timed-out session back to `PendingBoot` so a fresh MicroVM starts on
     /// the next `run` call (useful for long-lived MCP servers recovering from a command timeout).
     pub fn reset_vm(&mut self) {
@@ -798,7 +1016,8 @@ impl SandboxSession<'_> {
             .as_deref()
             .unwrap_or(&self.default_workdir)
             .to_string();
-        let effective_env = merge_image_env(&self.image_cfg, &opts.env);
+        let effective_env = merge_effective_env(&self.image_cfg, &self.policy.env, &opts.env);
+        let effective_timeout = opts.timeout_ms.or(self.policy.default_timeout_ms);
 
         let vm = self.ensure_vm()?;
         let step = match vm.exec_step(
@@ -806,7 +1025,7 @@ impl SandboxSession<'_> {
             &argv,
             &effective_env,
             &opts.secrets,
-            opts.timeout_ms,
+            effective_timeout,
         ) {
             Ok(s) => s,
             Err(e) => {
@@ -944,20 +1163,25 @@ fn ingest_host_leaf(
     Ok(())
 }
 
-fn merge_image_env(
+fn merge_effective_env(
     image_cfg: &ImageConfig,
+    policy_env: &BTreeMap<String, String>,
     user_env: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
     let mut merged = image_cfg.env_map();
+    for (k, v) in policy_env {
+        merged.insert(k.clone(), v.clone());
+    }
     for (k, v) in user_env {
         merged.insert(k.clone(), v.clone());
     }
     merged
 }
 
-fn with_image_env(opts: &RunOptions, image_cfg: &ImageConfig) -> RunOptions {
+fn with_effective_opts(opts: &RunOptions, image_cfg: &ImageConfig, policy: &Policy) -> RunOptions {
     let mut out = opts.clone();
-    out.env = merge_image_env(image_cfg, &opts.env);
+    out.env = merge_effective_env(image_cfg, &policy.env, &opts.env);
+    out.timeout_ms = opts.timeout_ms.or(policy.default_timeout_ms);
     out
 }
 
@@ -972,5 +1196,904 @@ fn unix_mode_or(meta: &std::fs::Metadata, default_mode: u32) -> u32 {
     {
         let _ = meta;
         default_mode
+    }
+}
+
+// ============================================================================
+// Declarative `Ampulfile` Parser & Content-Addressed Cached `ampul build`
+// ============================================================================
+
+/// Parsed declarative `Ampulfile` blueprint for building a portable single-file `.amp`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ampulfile {
+    pub base_image: String,
+    pub from_tar: Option<PathBuf>,
+    pub steps: Vec<AmpulStep>,
+}
+
+/// One declarative build step inside an `Ampulfile`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AmpulStep {
+    Workdir(String),
+    Env {
+        key: String,
+        value: String,
+    },
+    Secret(SecretName),
+    Network(NetworkPolicy),
+    Policy {
+        vcpus: Option<u8>,
+        ram_mib: Option<u32>,
+        default_timeout_ms: Option<u64>,
+        max_output_bytes: Option<u64>,
+    },
+    Copy {
+        src: PathBuf,
+        dest: String,
+    },
+    Run(String),
+}
+
+impl AmpulStep {
+    pub fn display_summary(&self) -> String {
+        match self {
+            AmpulStep::Workdir(w) => format!("WORKDIR {w}"),
+            AmpulStep::Env { key, value } => format!("ENV {key}={value}"),
+            AmpulStep::Secret(name) => format!("SECRET {}", name.as_str()),
+            AmpulStep::Network(n) => format!("NETWORK {}", n.as_str()),
+            AmpulStep::Policy {
+                vcpus,
+                ram_mib,
+                default_timeout_ms,
+                max_output_bytes,
+            } => {
+                let mut parts = Vec::new();
+                if let Some(v) = vcpus {
+                    parts.push(format!("vcpus={v}"));
+                }
+                if let Some(r) = ram_mib {
+                    parts.push(format!("ram={r}"));
+                }
+                if let Some(t) = default_timeout_ms {
+                    parts.push(format!("timeout={t}"));
+                }
+                if let Some(m) = max_output_bytes {
+                    parts.push(format!("max_output={m}"));
+                }
+                format!("POLICY {}", parts.join(" "))
+            }
+            AmpulStep::Copy { src, dest } => format!("COPY {} {dest}", src.display()),
+            AmpulStep::Run(cmd) => format!("RUN {cmd}"),
+        }
+    }
+}
+
+impl Ampulfile {
+    /// Parse an `Ampulfile` source string supporting `#` comments and trailing `\` line continuations.
+    pub fn parse(src: &str) -> Result<Self> {
+        let logical_lines = join_ampulfile_lines(src);
+        let mut base_image: Option<String> = None;
+        let mut from_tar: Option<PathBuf> = None;
+        let mut steps = Vec::new();
+
+        for (lineno, line) in logical_lines {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let (verb_raw, rest) = match trimmed.split_once(char::is_whitespace) {
+                Some((v, r)) => (v, r.trim()),
+                None => (trimmed, ""),
+            };
+            let verb = verb_raw.to_ascii_uppercase();
+            match verb.as_str() {
+                "FROM" => {
+                    if base_image.is_some() {
+                        return Err(Error::InvalidPolicy(format!(
+                            "Ampulfile line {lineno}: duplicate FROM instruction"
+                        )));
+                    }
+                    let tokens: Vec<&str> = rest.split_whitespace().collect();
+                    if tokens.is_empty() {
+                        return Err(Error::InvalidPolicy(format!(
+                            "Ampulfile line {lineno}: FROM requires an image reference"
+                        )));
+                    }
+                    base_image = Some(tokens[0].to_string());
+                    if tokens.len() == 3 && tokens[1] == "--from-tar" {
+                        from_tar = Some(PathBuf::from(tokens[2]));
+                    } else if tokens.len() != 1 {
+                        return Err(Error::InvalidPolicy(format!(
+                            "Ampulfile line {lineno}: invalid FROM arguments '{rest}'"
+                        )));
+                    }
+                }
+                _ if base_image.is_none() => {
+                    return Err(Error::InvalidPolicy(format!(
+                        "Ampulfile line {lineno}: first instruction must be FROM (got {verb})"
+                    )));
+                }
+                "WORKDIR" => {
+                    if !rest.starts_with('/') || rest.contains('\0') {
+                        return Err(Error::InvalidPolicy(format!(
+                            "Ampulfile line {lineno}: WORKDIR must be an absolute guest path, got '{rest}'"
+                        )));
+                    }
+                    steps.push(AmpulStep::Workdir(rest.to_string()));
+                }
+                "ENV" => {
+                    let (k, v) = parse_env_directive(rest).ok_or_else(|| {
+                        Error::InvalidPolicy(format!(
+                            "Ampulfile line {lineno}: ENV expects KEY=VALUE or KEY VALUE, got '{rest}'"
+                        ))
+                    })?;
+                    steps.push(AmpulStep::Env { key: k, value: v });
+                }
+                "SECRET" => {
+                    let name = SecretName::parse(rest).map_err(|e| {
+                        Error::InvalidPolicy(format!("Ampulfile line {lineno}: {e}"))
+                    })?;
+                    steps.push(AmpulStep::Secret(name));
+                }
+                "NETWORK" => {
+                    let net = NetworkPolicy::parse(rest).map_err(|e| {
+                        Error::InvalidPolicy(format!("Ampulfile line {lineno}: {e}"))
+                    })?;
+                    steps.push(AmpulStep::Network(net));
+                }
+                "POLICY" => {
+                    let mut vcpus = None;
+                    let mut ram_mib = None;
+                    let mut default_timeout_ms = None;
+                    let mut max_output_bytes = None;
+                    let tokens: Vec<&str> = rest.split_whitespace().collect();
+                    if tokens.is_empty() {
+                        return Err(Error::InvalidPolicy(format!(
+                            "Ampulfile line {lineno}: POLICY requires at least one key=value pair"
+                        )));
+                    }
+                    for tok in tokens {
+                        let (k, v) = tok.split_once('=').ok_or_else(|| {
+                            Error::InvalidPolicy(format!(
+                                "Ampulfile line {lineno}: invalid POLICY token '{tok}'"
+                            ))
+                        })?;
+                        match k {
+                            "vcpus" => {
+                                vcpus = Some(v.parse::<u8>().map_err(|_| {
+                                    Error::InvalidPolicy(format!(
+                                        "Ampulfile line {lineno}: invalid vcpus '{v}'"
+                                    ))
+                                })?);
+                            }
+                            "ram" | "ram_mib" => {
+                                ram_mib = Some(v.parse::<u32>().map_err(|_| {
+                                    Error::InvalidPolicy(format!(
+                                        "Ampulfile line {lineno}: invalid ram '{v}'"
+                                    ))
+                                })?);
+                            }
+                            "timeout" | "timeout_ms" | "default_timeout_ms" => {
+                                default_timeout_ms = Some(v.parse::<u64>().map_err(|_| {
+                                    Error::InvalidPolicy(format!(
+                                        "Ampulfile line {lineno}: invalid timeout '{v}'"
+                                    ))
+                                })?);
+                            }
+                            "max_output" | "max_output_bytes" => {
+                                max_output_bytes = Some(v.parse::<u64>().map_err(|_| {
+                                    Error::InvalidPolicy(format!(
+                                        "Ampulfile line {lineno}: invalid max_output '{v}'"
+                                    ))
+                                })?);
+                            }
+                            _ => {
+                                return Err(Error::InvalidPolicy(format!(
+                                    "Ampulfile line {lineno}: unknown POLICY key '{k}'"
+                                )));
+                            }
+                        }
+                    }
+                    steps.push(AmpulStep::Policy {
+                        vcpus,
+                        ram_mib,
+                        default_timeout_ms,
+                        max_output_bytes,
+                    });
+                }
+                "COPY" => {
+                    let tokens: Vec<&str> = rest.split_whitespace().collect();
+                    if tokens.len() != 2 {
+                        return Err(Error::InvalidPolicy(format!(
+                            "Ampulfile line {lineno}: COPY expects <host_src> <guest_dest>, got '{rest}'"
+                        )));
+                    }
+                    let src_rel = PathBuf::from(tokens[0]);
+                    if src_rel.is_absolute()
+                        || src_rel
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        return Err(Error::InvalidPath(format!(
+                            "Ampulfile line {lineno}: COPY source '{}' must stay inside build context",
+                            tokens[0]
+                        )));
+                    }
+                    let _ = CanonicalPath::parse(tokens[1])?;
+                    steps.push(AmpulStep::Copy {
+                        src: src_rel,
+                        dest: tokens[1].to_string(),
+                    });
+                }
+                "RUN" => {
+                    if rest.is_empty() {
+                        return Err(Error::InvalidPolicy(format!(
+                            "Ampulfile line {lineno}: RUN requires a command"
+                        )));
+                    }
+                    steps.push(AmpulStep::Run(rest.to_string()));
+                }
+                other => {
+                    return Err(Error::InvalidPolicy(format!(
+                        "Ampulfile line {lineno}: unknown instruction '{other}'"
+                    )));
+                }
+            }
+        }
+
+        let base_image = base_image.ok_or_else(|| {
+            Error::InvalidPolicy("Ampulfile is empty or missing required FROM instruction".into())
+        })?;
+        Ok(Self {
+            base_image,
+            from_tar,
+            steps,
+        })
+    }
+}
+
+/// Options controlling `build_ampulfile`.
+#[derive(Clone, Debug, Default)]
+pub struct BuildOptions {
+    pub arch: Option<Arch>,
+    pub no_cache: bool,
+    pub secrets: BTreeMap<SecretName, SecretValue>,
+    pub keep_failed: Option<PathBuf>,
+}
+
+/// Per-step report returned by `build_ampulfile`.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct BuildStepReport {
+    pub index: usize,
+    pub instruction: String,
+    pub cached: bool,
+    pub duration_ms: u64,
+    pub snapshot_id: Option<String>,
+}
+
+/// Summary report returned by `build_ampulfile`.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct BuildReport {
+    pub output_path: String,
+    pub image_ref: String,
+    pub image_digest: String,
+    pub arch: String,
+    pub total_ms: u64,
+    pub cache_hits: usize,
+    pub steps: Vec<BuildStepReport>,
+}
+
+/// Build a reproducible single-file `.amp` from a parsed `Ampulfile` with content-addressed
+/// step caching (`~/.ampul/build-cache/`) and warm MicroVM reuse across consecutive `RUN` steps.
+pub fn build_ampulfile(
+    ampulfile: &Ampulfile,
+    context_dir: &Path,
+    output_path: &Path,
+    opts: &BuildOptions,
+) -> Result<BuildReport> {
+    let started = Instant::now();
+    let arch = opts.arch.unwrap_or_else(Arch::host);
+
+    // 1. Resolve immutable base OCI image (or local rootfs tarball relative to context_dir).
+    let cached_img = match &ampulfile.from_tar {
+        Some(tar_rel) => {
+            let tar_path = if tar_rel.is_absolute() {
+                tar_rel.clone()
+            } else {
+                context_dir.join(tar_rel)
+            };
+            oci::import_rootfs_tar(&tar_path, &ampulfile.base_image, arch)?
+        }
+        None => oci::resolve_or_pull(&ampulfile.base_image, arch, false)?,
+    };
+
+    // 2. Precompute deterministic content-addressed BLAKE3 step keys & validate policy progression.
+    let mut sim_policy = Policy::default();
+    if let Some(ref wd) = cached_img.config.workdir {
+        sim_policy.workdir = wd.clone();
+    }
+    let mut base_hasher = blake3::Hasher::new();
+    base_hasher.update(b"ampul-build-v1-workdir-mkdir\0");
+    base_hasher.update(cached_img.digest.as_str().as_bytes());
+    base_hasher.update(b"\0");
+    base_hasher.update(arch.as_str().as_bytes());
+    base_hasher.update(b"\0");
+    base_hasher.update(sim_policy.workdir.as_bytes());
+    let base_key = hex_encode(base_hasher.finalize().as_bytes());
+
+    let mut step_keys: Vec<Option<String>> = Vec::with_capacity(ampulfile.steps.len());
+    let mut prev_key = base_key.clone();
+    let mut cache_chain_alive = !opts.no_cache;
+
+    for step in &ampulfile.steps {
+        let mut h = blake3::Hasher::new();
+        h.update(prev_key.as_bytes());
+        h.update(b"\0");
+        let mut step_cacheable = cache_chain_alive;
+        match step {
+            AmpulStep::Workdir(w) => {
+                sim_policy.workdir = w.clone();
+                h.update(b"WORKDIR\0");
+                h.update(w.as_bytes());
+            }
+            AmpulStep::Env { key, value } => {
+                sim_policy.env.insert(key.clone(), value.clone());
+                sim_policy.validate()?;
+                h.update(b"ENV\0");
+                h.update(key.as_bytes());
+                h.update(b"=");
+                h.update(value.as_bytes());
+            }
+            AmpulStep::Secret(name) => {
+                if !sim_policy.required_secrets.contains(name) {
+                    sim_policy.required_secrets.push(name.clone());
+                }
+                sim_policy.validate()?;
+                h.update(b"SECRET\0");
+                h.update(name.as_str().as_bytes());
+            }
+            AmpulStep::Network(net) => {
+                sim_policy.network = *net;
+                h.update(b"NETWORK\0");
+                h.update(net.as_str().as_bytes());
+            }
+            AmpulStep::Policy {
+                vcpus,
+                ram_mib,
+                default_timeout_ms,
+                max_output_bytes,
+            } => {
+                if let Some(v) = vcpus {
+                    sim_policy.vcpus = *v;
+                }
+                if let Some(r) = ram_mib {
+                    sim_policy.ram_mib = *r;
+                }
+                if let Some(t) = default_timeout_ms {
+                    sim_policy.default_timeout_ms = Some(*t);
+                }
+                if let Some(m) = max_output_bytes {
+                    sim_policy.max_output_bytes = *m;
+                }
+                sim_policy.validate()?;
+                h.update(b"POLICY\0");
+                h.update(
+                    format!(
+                        "{}:{}:{:?}:{}",
+                        sim_policy.vcpus,
+                        sim_policy.ram_mib,
+                        sim_policy.default_timeout_ms,
+                        sim_policy.max_output_bytes
+                    )
+                    .as_bytes(),
+                );
+            }
+            AmpulStep::Copy { src, dest } => {
+                let host_src = context_dir.join(src);
+                if !host_src.exists() {
+                    return Err(Error::Io(std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("Ampulfile COPY source not found: {}", host_src.display()),
+                    )));
+                }
+                let content_hash = hash_host_path_content(&host_src)?;
+                h.update(b"COPY\0");
+                h.update(dest.as_bytes());
+                h.update(b"\0");
+                h.update(&content_hash);
+            }
+            AmpulStep::Run(cmd) => {
+                if !opts.secrets.is_empty() {
+                    // Never read/write shared build cache once runtime secrets enter the chain.
+                    step_cacheable = false;
+                    cache_chain_alive = false;
+                }
+                h.update(b"RUN\0");
+                h.update(sim_policy.workdir.as_bytes());
+                h.update(b"\0");
+                h.update(sim_policy.network.as_str().as_bytes());
+                h.update(b"\0");
+                for (ek, ev) in &sim_policy.env {
+                    h.update(ek.as_bytes());
+                    h.update(b"=");
+                    h.update(ev.as_bytes());
+                    h.update(b"\0");
+                }
+                h.update(cmd.as_bytes());
+            }
+        }
+        let next_key = hex_encode(h.finalize().as_bytes());
+        if step_cacheable {
+            step_keys.push(Some(next_key.clone()));
+        } else {
+            step_keys.push(None);
+        }
+        prev_key = next_key;
+    }
+
+    // 3. Locate deepest consecutive build-cache hit prefix.
+    let cache_root = oci::cache_dir()?.join("build-cache");
+    let mut deepest_hit: Option<usize> = None;
+    if !opts.no_cache {
+        for (idx, key_opt) in step_keys.iter().enumerate() {
+            let Some(k) = key_opt else {
+                break;
+            };
+            if cache_root.join(format!("{k}.amp")).is_file() {
+                deepest_hit = Some(idx);
+            } else {
+                break;
+            }
+        }
+    }
+
+    // 4. Prepare atomic temporary output `.amp` file.
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp_out = output_path.with_extension(format!("amp.build.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_out);
+
+    let mut step_reports = Vec::with_capacity(ampulfile.steps.len());
+    let mut cache_hits = 0usize;
+    let start_idx: usize;
+
+    let mut sb = if let Some(hit_idx) = deepest_hit {
+        let hit_key = step_keys[hit_idx]
+            .as_deref()
+            .unwrap_or_else(|| unreachable!("deepest_hit always points to Some(key)"));
+        let cached_file = cache_root.join(format!("{hit_key}.amp"));
+        std::fs::copy(&cached_file, &tmp_out)?;
+        for (i, step) in ampulfile.steps.iter().take(hit_idx + 1).enumerate() {
+            step_reports.push(BuildStepReport {
+                index: i + 1,
+                instruction: step.display_summary(),
+                cached: true,
+                duration_ms: 0,
+                snapshot_id: None,
+            });
+            cache_hits += 1;
+        }
+        start_idx = hit_idx + 1;
+        Sandbox::open(&tmp_out)?
+    } else {
+        let mut init_policy = Policy::default();
+        if let Some(ref wd) = cached_img.config.workdir {
+            init_policy.workdir = wd.clone();
+        }
+        start_idx = 0;
+        Sandbox::create_with_digest(
+            &tmp_out,
+            &ampulfile.base_image,
+            &cached_img.digest,
+            arch,
+            &init_policy,
+        )?
+    };
+
+    // 5. Execute uncached steps, reusing a warm `SandboxSession` across consecutive RUN steps!
+    let exec_res = (|| -> Result<()> {
+        let mut build_ctx = BuildRecordCtx {
+            tmp_out: &tmp_out,
+            cache_root: &cache_root,
+            reports: &mut step_reports,
+        };
+        let mut idx = start_idx;
+        while idx < ampulfile.steps.len() {
+            let step = &ampulfile.steps[idx];
+            let t0 = Instant::now();
+            match step {
+                AmpulStep::Workdir(w) => {
+                    let mut p = sb.meta()?.policy;
+                    p.workdir = w.clone();
+                    sb.update_policy(&p)?;
+                    // Match Dockerfile WORKDIR semantics: ensure non-root workdir exists in the
+                    // delta tree offline (< 1ms) so subsequent RUN commands can `cd` into it.
+                    let snap_id = if w != "/" {
+                        let cp = CanonicalPath::parse(w)?;
+                        let cur_tree = sb.tree("HEAD")?;
+                        if !cur_tree.entries.contains_key(&cp) {
+                            let active_branch = sb.meta()?.active_branch;
+                            let snap = sb.store_mut().commit_with(
+                                CommitParams {
+                                    branch: active_branch,
+                                    command: vec!["workdir".into(), w.clone()],
+                                    workdir: w.clone(),
+                                    exit_code: Some(0),
+                                    duration_ms: 0,
+                                    stdout: Vec::new(),
+                                    stderr: Vec::new(),
+                                    note: format!("ampulfile: WORKDIR {w}"),
+                                },
+                                |_blobs, parent| {
+                                    let mut tree = parent.clone();
+                                    ensure_parent_dirs(&mut tree, &cp)?;
+                                    tree.entries
+                                        .entry(cp.clone())
+                                        .or_insert_with(|| TreeEntry::dir(0o755, 0, 0, false));
+                                    Ok(tree)
+                                },
+                            )?;
+                            Some(snap.short_id())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    build_ctx.record(&sb, idx, step, step_keys[idx].as_deref(), snap_id, t0)?;
+                    idx += 1;
+                }
+                AmpulStep::Env { key, value } => {
+                    let mut p = sb.meta()?.policy;
+                    p.env.insert(key.clone(), value.clone());
+                    sb.update_policy(&p)?;
+                    build_ctx.record(&sb, idx, step, step_keys[idx].as_deref(), None, t0)?;
+                    idx += 1;
+                }
+                AmpulStep::Secret(_name) => {
+                    // Runtime secret declarations are validated upfront against `policy.env` and
+                    // persisted onto the final `.amp` after build-time `RUN` steps finish so
+                    // `SECRET OPENAI_API_KEY` can be declared anywhere in `Ampulfile` without
+                    // forcing dummy runtime secrets during `RUN apk add ...`.
+                    build_ctx.record(&sb, idx, step, step_keys[idx].as_deref(), None, t0)?;
+                    idx += 1;
+                }
+                AmpulStep::Network(net) => {
+                    let mut p = sb.meta()?.policy;
+                    p.network = *net;
+                    sb.update_policy(&p)?;
+                    build_ctx.record(&sb, idx, step, step_keys[idx].as_deref(), None, t0)?;
+                    idx += 1;
+                }
+                AmpulStep::Policy {
+                    vcpus,
+                    ram_mib,
+                    default_timeout_ms,
+                    max_output_bytes,
+                } => {
+                    let mut p = sb.meta()?.policy;
+                    if let Some(v) = vcpus {
+                        p.vcpus = *v;
+                    }
+                    if let Some(r) = ram_mib {
+                        p.ram_mib = *r;
+                    }
+                    if let Some(t) = default_timeout_ms {
+                        p.default_timeout_ms = Some(*t);
+                    }
+                    if let Some(m) = max_output_bytes {
+                        p.max_output_bytes = *m;
+                    }
+                    sb.update_policy(&p)?;
+                    build_ctx.record(&sb, idx, step, step_keys[idx].as_deref(), None, t0)?;
+                    idx += 1;
+                }
+                AmpulStep::Copy { src, dest } => {
+                    let host_src = context_dir.join(src);
+                    let (snap, _count) =
+                        sb.put_path(&host_src, dest, None, &format!("ampulfile: COPY -> {dest}"))?;
+                    build_ctx.record(
+                        &sb,
+                        idx,
+                        step,
+                        step_keys[idx].as_deref(),
+                        Some(snap.short_id()),
+                        t0,
+                    )?;
+                    idx += 1;
+                }
+                AmpulStep::Run(_) => {
+                    // Batch consecutive RUN steps into a SINGLE warm MicroVM session!
+                    let mut sess = sb.session()?;
+                    while idx < ampulfile.steps.len() {
+                        let AmpulStep::Run(ref cmd) = ampulfile.steps[idx] else {
+                            break;
+                        };
+                        let st0 = Instant::now();
+                        let run_opts = RunOptions {
+                            secrets: opts.secrets.clone(),
+                            note: format!("ampulfile: RUN step {}", idx + 1),
+                            ..RunOptions::default()
+                        };
+                        let out = sess.run_with(["sh", "-ec", cmd], &run_opts)?;
+                        if out.exit_code != 0 {
+                            let _ = sess.close();
+                            return Err(Error::Vm(format!(
+                                "Ampulfile step {} (`RUN {}`) failed with exit code {}\nstdout: {}\nstderr: {}",
+                                idx + 1,
+                                cmd,
+                                out.exit_code,
+                                String::from_utf8_lossy(&out.stdout).trim(),
+                                String::from_utf8_lossy(&out.stderr).trim(),
+                            )));
+                        }
+                        if let Some(key) = step_keys[idx].as_deref() {
+                            sess.sandbox().store().checkpoint()?;
+                            save_build_cache_entry(build_ctx.tmp_out, build_ctx.cache_root, key)?;
+                        }
+                        build_ctx.reports.push(BuildStepReport {
+                            index: idx + 1,
+                            instruction: ampulfile.steps[idx].display_summary(),
+                            cached: false,
+                            duration_ms: st0.elapsed().as_millis() as u64,
+                            snapshot_id: Some(out.snapshot.short_id()),
+                        });
+                        idx += 1;
+                    }
+                    sess.close()?;
+                }
+            }
+        }
+        // Persist all declared runtime `SECRET` names onto the built `.amp` (even on full cache hit).
+        for step in &ampulfile.steps {
+            if let AmpulStep::Secret(name) = step {
+                sb.declare_secret(name)?;
+            }
+        }
+        sb.store().checkpoint()?;
+        Ok(())
+    })();
+
+    drop(sb);
+    if let Err(e) = exec_res {
+        if let Some(ref fail_dest) = opts.keep_failed {
+            let _ = std::fs::rename(&tmp_out, fail_dest);
+        } else {
+            let _ = std::fs::remove_file(&tmp_out);
+        }
+        return Err(e);
+    }
+
+    std::fs::rename(&tmp_out, output_path)?;
+    // Clean up any leftover WAL sidecars for the temp file name if present.
+    let _ = std::fs::remove_file(format!("{}-wal", tmp_out.display()));
+    let _ = std::fs::remove_file(format!("{}-shm", tmp_out.display()));
+
+    Ok(BuildReport {
+        output_path: output_path.display().to_string(),
+        image_ref: ampulfile.base_image.clone(),
+        image_digest: cached_img.digest.as_str().to_string(),
+        arch: arch.as_str().to_string(),
+        total_ms: started.elapsed().as_millis() as u64,
+        cache_hits,
+        steps: step_reports,
+    })
+}
+
+struct BuildRecordCtx<'a> {
+    tmp_out: &'a Path,
+    cache_root: &'a Path,
+    reports: &'a mut Vec<BuildStepReport>,
+}
+
+impl BuildRecordCtx<'_> {
+    fn record(
+        &mut self,
+        sb: &Sandbox,
+        idx: usize,
+        step: &AmpulStep,
+        cache_key: Option<&str>,
+        snapshot_id: Option<String>,
+        t0: Instant,
+    ) -> Result<()> {
+        if let Some(key) = cache_key {
+            sb.store().checkpoint()?;
+            save_build_cache_entry(self.tmp_out, self.cache_root, key)?;
+        }
+        self.reports.push(BuildStepReport {
+            index: idx + 1,
+            instruction: step.display_summary(),
+            cached: false,
+            duration_ms: t0.elapsed().as_millis() as u64,
+            snapshot_id,
+        });
+        Ok(())
+    }
+}
+
+fn save_build_cache_entry(src_amp: &Path, cache_root: &Path, key: &str) -> Result<()> {
+    std::fs::create_dir_all(cache_root)?;
+    let dest = cache_root.join(format!("{key}.amp"));
+    if dest.is_file() {
+        return Ok(());
+    }
+    let tmp = cache_root.join(format!("{key}.amp.tmp.{}", std::process::id()));
+    std::fs::copy(src_amp, &tmp)?;
+    std::fs::rename(&tmp, &dest)?;
+    prune_build_cache(cache_root, 64);
+    Ok(())
+}
+
+fn prune_build_cache(cache_root: &Path, max_entries: usize) {
+    let Ok(rd) = std::fs::read_dir(cache_root) else {
+        return;
+    };
+    let mut items: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("amp") {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((mtime, p))
+        })
+        .collect();
+    if items.len() <= max_entries {
+        return;
+    }
+    items.sort_by_key(|b| std::cmp::Reverse(b.0));
+    for (_, old_path) in items.into_iter().skip(max_entries) {
+        let _ = std::fs::remove_file(old_path);
+    }
+}
+
+fn join_ampulfile_lines(src: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut acc = String::new();
+    let mut start_line = 0usize;
+    for (i, raw) in src.lines().enumerate() {
+        let lineno = i + 1;
+        let is_cont = !acc.is_empty();
+        if !is_cont {
+            start_line = lineno;
+        }
+        let seg = if is_cont { raw.trim_start() } else { raw };
+        let trimmed_end = seg.trim_end();
+        if let Some(stripped) = trimmed_end.strip_suffix('\\') {
+            acc.push_str(stripped.trim_end());
+            acc.push(' ');
+        } else {
+            acc.push_str(seg);
+            out.push((start_line, std::mem::take(&mut acc)));
+        }
+    }
+    if !acc.is_empty() {
+        out.push((start_line, acc));
+    }
+    out
+}
+
+fn parse_env_directive(rest: &str) -> Option<(String, String)> {
+    let (k, raw_v) = if let Some((k, v)) = rest.split_once('=') {
+        (k.trim(), v.trim())
+    } else if let Some((k, v)) = rest.split_once(char::is_whitespace) {
+        (k.trim(), v.trim())
+    } else {
+        return None;
+    };
+    if k.is_empty() {
+        return None;
+    }
+    let val = if (raw_v.starts_with('"') && raw_v.ends_with('"') && raw_v.len() >= 2)
+        || (raw_v.starts_with('\'') && raw_v.ends_with('\'') && raw_v.len() >= 2)
+    {
+        raw_v[1..raw_v.len() - 1].to_string()
+    } else {
+        raw_v.to_string()
+    };
+    Some((k.to_string(), val))
+}
+
+fn hash_host_path_content(path: &Path) -> Result<Hash32> {
+    let mut hasher = blake3::Hasher::new();
+    hash_host_path_rec(path, "", &mut hasher)?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn hash_host_path_rec(path: &Path, rel: &str, hasher: &mut blake3::Hasher) -> Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    hasher.update(rel.as_bytes());
+    hasher.update(b"\0");
+    if meta.file_type().is_dir() {
+        hasher.update(b"D");
+        hasher.update(&unix_mode_or(&meta, 0o755).to_le_bytes());
+        let mut entries: Vec<_> = std::fs::read_dir(path)?.collect::<std::io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name();
+            let name_str = name.to_str().ok_or_else(|| {
+                Error::InvalidPath(format!("non-utf8 filename: {}", name.to_string_lossy()))
+            })?;
+            let child_rel = if rel.is_empty() {
+                name_str.to_string()
+            } else {
+                format!("{rel}/{name_str}")
+            };
+            hash_host_path_rec(&entry.path(), &child_rel, hasher)?;
+        }
+    } else if meta.file_type().is_symlink() {
+        hasher.update(b"L");
+        let target = std::fs::read_link(path)?;
+        let t_str = target
+            .to_str()
+            .ok_or_else(|| Error::InvalidPath("non-utf8 symlink target".into()))?;
+        hasher.update(t_str.as_bytes());
+    } else if meta.file_type().is_file() {
+        hasher.update(b"F");
+        hasher.update(&unix_mode_or(&meta, 0o644).to_le_bytes());
+        let bytes = std::fs::read(path)?;
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    hasher.update(b"\n");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_ampulfile_directives_continuations_and_guards() {
+        let src = r#"
+# Example Ampulfile
+FROM alpine:3.21
+WORKDIR /workspace
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV GREETING "hello world"
+SECRET OPENAI_API_KEY
+POLICY vcpus=2 ram=512 timeout=30000 max_output=4194304
+NETWORK host
+RUN apk add --no-cache \
+    jq \
+    git
+COPY ./app /workspace
+NETWORK none
+RUN jq --version
+"#;
+        let af = Ampulfile::parse(src).expect("parse Ampulfile");
+        assert_eq!(af.base_image, "alpine:3.21");
+        assert_eq!(af.steps.len(), 10);
+        assert_eq!(af.steps[0], AmpulStep::Workdir("/workspace".into()));
+        assert_eq!(
+            af.steps[2],
+            AmpulStep::Env {
+                key: "GREETING".into(),
+                value: "hello world".into(),
+            }
+        );
+        assert_eq!(
+            af.steps[3],
+            AmpulStep::Secret(SecretName::parse("OPENAI_API_KEY").expect("s"))
+        );
+        assert_eq!(af.steps[5], AmpulStep::Network(NetworkPolicy::Host));
+        assert_eq!(
+            af.steps[6],
+            AmpulStep::Run("apk add --no-cache jq git".into())
+        );
+        assert_eq!(af.steps[8], AmpulStep::Network(NetworkPolicy::None));
+
+        // Guard: COPY escaping build context must be rejected.
+        assert!(Ampulfile::parse("FROM alpine:3.21\nCOPY ../etc/passwd /tmp/p").is_err());
+        // Guard: missing FROM must be rejected.
+        assert!(Ampulfile::parse("RUN echo hi").is_err());
     }
 }

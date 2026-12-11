@@ -1746,3 +1746,90 @@ fn invariant_v2_sqlite_views_out_of_the_box() {
         "v_changes mismatch:\n{stdout}"
     );
 }
+
+#[test]
+fn invariant_v4_policy_env_secret_trigger_and_export_tar_gz() {
+    let td = TempDir::new().expect("td");
+    let amp = td.path().join("v4_policy.amp");
+    let digest =
+        OciDigest::parse("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+            .expect("digest");
+    let mut env = BTreeMap::new();
+    env.insert("APP_MODE".into(), "production".into());
+    let policy = Policy {
+        workdir: "/workspace".into(),
+        required_secrets: vec![SecretName::parse("TOP_SECRET").expect("sec")],
+        env,
+        max_output_bytes: 32_768,
+        default_timeout_ms: Some(15_000),
+        ..Policy::default()
+    };
+    let mut store =
+        Store::create(&amp, "alpine:3.21", &digest, Arch::host(), &policy).expect("create");
+    let meta = store.meta().expect("meta");
+    assert_eq!(
+        meta.policy.env.get("APP_MODE").map(String::as_str),
+        Some("production")
+    );
+    assert_eq!(meta.policy.max_output_bytes, 32_768);
+    assert_eq!(meta.policy.default_timeout_ms, Some(15_000));
+
+    // Secret-Free Invariant #2: storing a declared secret name in policy.env must be rejected!
+    let mut bad_policy = meta.policy.clone();
+    bad_policy.env.insert("TOP_SECRET".into(), "leaked".into());
+    assert!(
+        store.update_policy(&bad_policy).is_err(),
+        "Policy::validate must reject secret key in policy.env"
+    );
+
+    // Even a raw SQLite INSERT bypassing Rust validation must be aborted by the DB trigger!
+    drop(store);
+    let conn = rusqlite::Connection::open(&amp).expect("raw sqlite");
+    let raw_ins = conn.execute(
+        "INSERT INTO policy_env (key, value) VALUES ('TOP_SECRET', 'raw_bypass')",
+        [],
+    );
+    assert!(
+        raw_ins.is_err(),
+        "SQLite trigger trg_policy_env_no_secret must block raw bypass"
+    );
+    drop(conn);
+
+    // Write files offline + export deterministic .tar.gz
+    let mut sb = ampul::Sandbox::open(&amp).expect("open");
+    sb.write_files(
+        &[
+            ("/workspace/app.py", b"print('ok')\n", 0o755),
+            ("/workspace/data.txt", b"hello\n", 0o644),
+        ],
+        None,
+        "seed offline",
+    )
+    .expect("write_files");
+    let tar_gz = td.path().join("export.tar.gz");
+    let count = sb
+        .export_tar_gz("HEAD", Some("/workspace"), &tar_gz)
+        .expect("export_tar_gz");
+    assert_eq!(count, 2);
+
+    let file = std::fs::File::open(&tar_gz).expect("open tar.gz");
+    let dec = flate2::read::GzDecoder::new(file);
+    let mut ar = tar::Archive::new(dec);
+    let mut entries = BTreeMap::new();
+    for e in ar.entries().expect("entries") {
+        let mut e = e.expect("entry");
+        let p = e.path().expect("path").to_string_lossy().into_owned();
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(&mut e, &mut body).expect("read");
+        entries.insert(p, body);
+    }
+    assert_eq!(
+        entries.get("app.py").map(Vec::as_slice),
+        Some(&b"print('ok')\n"[..])
+    );
+    assert_eq!(
+        entries.get("data.txt").map(Vec::as_slice),
+        Some(&b"hello\n"[..])
+    );
+    assert_eq!(sb.verify().expect("verify").sqlite_integrity, "ok");
+}

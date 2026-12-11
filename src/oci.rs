@@ -131,6 +131,225 @@ pub struct CachedImage {
     pub stats: Option<ErofsStats>,
 }
 
+/// Summary of a locally cached OCI base image in `~/.ampul/images`.
+#[derive(Clone, Debug, Serialize)]
+pub struct CachedImageInfo {
+    pub digest: String,
+    pub tags: Vec<String>,
+    pub erofs_bytes: u64,
+    pub workdir: Option<String>,
+    pub env_count: usize,
+    pub erofs_path: String,
+}
+
+/// Summary of host cache disk usage under `~/.ampul` (`images/`, `trees/`, `build-cache/`).
+#[derive(Clone, Debug, Serialize)]
+pub struct CacheSummary {
+    pub cache_dir: String,
+    pub images_count: usize,
+    pub images_bytes: u64,
+    pub trees_count: usize,
+    pub trees_bytes: u64,
+    pub build_cache_count: usize,
+    pub build_cache_bytes: u64,
+    pub total_bytes: u64,
+}
+
+/// Result of pruning cached host artifacts.
+#[derive(Clone, Debug, Serialize)]
+pub struct PruneReport {
+    pub trees_removed: usize,
+    pub build_cache_removed: usize,
+    pub images_removed: usize,
+    pub bytes_reclaimed: u64,
+}
+
+/// List all cached OCI base images along with known local tag mappings and sizes.
+pub fn list_cached_images() -> Result<Vec<CachedImageInfo>> {
+    let base = cache_dir()?;
+    let images_dir = base.join("images");
+    if !images_dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    let tag_idx: TagIndex = tag_index_path()
+        .ok()
+        .and_then(|p| std::fs::read(p).ok())
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    let mut tags_by_digest: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, digest_str) in tag_idx.entries {
+        let display = match k.split_once('|') {
+            Some((arch, img_ref)) => format!("{img_ref} ({arch})"),
+            None => k,
+        };
+        tags_by_digest.entry(digest_str).or_default().push(display);
+    }
+
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(&images_dir)?.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let erofs = dir.join("base.erofs");
+        if !erofs.is_file() {
+            continue;
+        }
+        let Some(hex) = dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let digest_str = format!("sha256:{hex}");
+        let Ok(digest) = OciDigest::parse(&digest_str) else {
+            continue;
+        };
+        let cfg = load_cached_config(&digest);
+        let erofs_bytes = std::fs::metadata(&erofs).map(|m| m.len()).unwrap_or(0);
+        let mut tags = tags_by_digest.remove(&digest_str).unwrap_or_default();
+        tags.sort();
+        out.push(CachedImageInfo {
+            digest: digest_str,
+            tags,
+            erofs_bytes,
+            workdir: cfg.workdir,
+            env_count: cfg.env.len(),
+            erofs_path: erofs.display().to_string(),
+        });
+    }
+    out.sort_by(|a, b| {
+        b.erofs_bytes
+            .cmp(&a.erofs_bytes)
+            .then_with(|| a.digest.cmp(&b.digest))
+    });
+    Ok(out)
+}
+
+/// Inspect host cache usage across `images/`, `trees/` (`prev.erofs`), and `build-cache/`.
+pub fn cache_summary() -> Result<CacheSummary> {
+    let base = cache_dir()?;
+    let (images_count, images_bytes) = dir_files_matching(&base.join("images"), "base.erofs");
+    let (trees_count, trees_bytes) = dir_ext_stats(&base.join("trees"), "erofs");
+    let (build_cache_count, build_cache_bytes) = dir_ext_stats(&base.join("build-cache"), "amp");
+    Ok(CacheSummary {
+        cache_dir: base.display().to_string(),
+        images_count,
+        images_bytes,
+        trees_count,
+        trees_bytes,
+        build_cache_count,
+        build_cache_bytes,
+        total_bytes: images_bytes + trees_bytes + build_cache_bytes,
+    })
+}
+
+/// Reclaim host cache disk space. By default removes derived `trees/` and `build-cache/`;
+/// pass `include_images = true` to also purge cached OCI `base.erofs` images.
+pub fn prune_cache(include_images: bool) -> Result<PruneReport> {
+    let base = cache_dir()?;
+    let (trees_removed, trees_bytes) = remove_dir_ext(&base.join("trees"), "erofs");
+    let (build_cache_removed, build_bytes) = remove_dir_ext(&base.join("build-cache"), "amp");
+    let mut images_removed = 0usize;
+    let mut images_bytes = 0u64;
+    if include_images {
+        let images_dir = base.join("images");
+        if images_dir.is_dir() {
+            for entry in std::fs::read_dir(&images_dir)?.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    let sz = dir_total_bytes(&p);
+                    if std::fs::remove_dir_all(&p).is_ok() {
+                        images_removed += 1;
+                        images_bytes += sz;
+                    }
+                }
+            }
+        }
+        if let Ok(tp) = tag_index_path() {
+            let _ = std::fs::remove_file(tp);
+        }
+    }
+    Ok(PruneReport {
+        trees_removed,
+        build_cache_removed,
+        images_removed,
+        bytes_reclaimed: trees_bytes + build_bytes + images_bytes,
+    })
+}
+
+fn dir_files_matching(root: &Path, filename: &str) -> (usize, u64) {
+    let Ok(rd) = std::fs::read_dir(root) else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for entry in rd.flatten() {
+        let cand = entry.path().join(filename);
+        if let Ok(m) = std::fs::metadata(&cand) {
+            if m.is_file() {
+                count += 1;
+                bytes += m.len();
+            }
+        }
+    }
+    (count, bytes)
+}
+
+fn dir_ext_stats(dir: &Path, ext: &str) -> (usize, u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some(ext) {
+            if let Ok(m) = std::fs::metadata(&p) {
+                if m.is_file() {
+                    count += 1;
+                    bytes += m.len();
+                }
+            }
+        }
+    }
+    (count, bytes)
+}
+
+fn remove_dir_ext(dir: &Path, ext: &str) -> (usize, u64) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut removed = 0usize;
+    let mut bytes = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some(ext) {
+            let sz = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+                bytes += sz;
+            }
+        }
+    }
+    (removed, bytes)
+}
+
+fn dir_total_bytes(dir: &Path) -> u64 {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if let Ok(m) = std::fs::metadata(&p) {
+            if m.is_file() {
+                total += m.len();
+            } else if m.is_dir() {
+                total += dir_total_bytes(&p);
+            }
+        }
+    }
+    total
+}
+
 /// Resolve the host cache directory (`$AMPUL_CACHE_DIR` or `$HOME/.ampul`).
 pub fn cache_dir() -> Result<PathBuf> {
     if let Ok(v) = std::env::var("AMPUL_CACHE_DIR") {
@@ -274,15 +493,29 @@ pub fn import_rootfs_tar(tar_path: &Path, image_ref: &str, arch: Arch) -> Result
     })
 }
 
+fn build_http_agent(img: &ImageRef) -> ureq::Agent {
+    let mut builder = ureq::AgentBuilder::new().timeout(Duration::from_secs(180));
+    if img.scheme() == "https" {
+        let proxy_var = std::env::var("HTTPS_PROXY")
+            .or_else(|_| std::env::var("https_proxy"))
+            .or_else(|_| std::env::var("ALL_PROXY"))
+            .ok();
+        if let Some(raw) = proxy_var {
+            if let Ok(proxy) = ureq::Proxy::new(raw.trim()) {
+                builder = builder.proxy(proxy);
+            }
+        }
+    }
+    builder.build()
+}
+
 fn pull_oci_parsed(
     orig_ref: &str,
     img: &ImageRef,
     expected_digest: Option<&OciDigest>,
     arch: Arch,
 ) -> Result<CachedImage> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(120))
-        .build();
+    let agent = build_http_agent(img);
     let basic_auth = lookup_docker_auth(&img.registry);
     let mut auth_header: Option<String> = None;
     let progress = should_show_progress();
@@ -635,7 +868,21 @@ fn fetch_with_auth(
         req.call().map_err(Box::new)
     };
 
-    match send(auth_header.as_deref()) {
+    let send_with_retry =
+        |hdr: Option<&str>| -> std::result::Result<ureq::Response, Box<ureq::Error>> {
+            match send(hdr) {
+                Ok(resp) => Ok(resp),
+                Err(boxed) => match *boxed {
+                    ureq::Error::Transport(_) => {
+                        std::thread::sleep(Duration::from_millis(250));
+                        send(hdr)
+                    }
+                    other => Err(Box::new(other)),
+                },
+            }
+        };
+
+    match send_with_retry(auth_header.as_deref()) {
         Ok(resp) => read_response_with_progress(resp, progress_label),
         Err(boxed) => match *boxed {
             ureq::Error::Status(401, resp) => {
@@ -656,7 +903,7 @@ fn fetch_with_auth(
                     let new_tok = request_bearer_token(agent, www, basic_auth)?;
                     *auth_header = Some(format!("Bearer {new_tok}"));
                 }
-                let resp2 = send(auth_header.as_deref())
+                let resp2 = send_with_retry(auth_header.as_deref())
                     .map_err(|e| Error::Oci(format!("OCI request failed for {url}: {e}")))?;
                 read_response_with_progress(resp2, progress_label)
             }

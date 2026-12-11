@@ -139,7 +139,7 @@ export class AmpulSandbox {
     await this.rpc("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "ampul-typescript", version: "0.3.0" },
+      clientInfo: { name: "ampul-typescript", version: "0.4.0" },
     });
     this.notify("notifications/initialized");
     return this;
@@ -243,6 +243,44 @@ export class AmpulSandbox {
     branches: Array<{ name: string; head_id: string; short_id: string; active: boolean }>;
   }> {
     return this.callTool("sandbox_branches", {});
+  }
+
+  async writeFile(
+    path: string,
+    content: string,
+    opts: { mode?: string; note?: string } = {},
+  ): Promise<{ snapshot_id: string; short_id: string; branch: string; path: string; bytes: number }> {
+    return this.callTool("sandbox_write_file", {
+      path,
+      content,
+      mode: opts.mode ?? "0644",
+      note: opts.note ?? "",
+    });
+  }
+
+  async parallelExec(
+    tasks: Array<{
+      branch: string;
+      command: string;
+      workdir?: string;
+      timeout_ms?: number;
+      note?: string;
+    }>,
+    from = "HEAD",
+  ): Promise<{ from: string; wall_ms: number; results: Array<Record<string, unknown>> }> {
+    return this.callTool("sandbox_parallel_exec", { from, tasks });
+  }
+
+  async gc(): Promise<{
+    snapshots_removed: number;
+    trees_removed: number;
+    manifests_removed: number;
+    chunks_removed: number;
+    bytes_before: number;
+    bytes_after: number;
+    bytes_reclaimed: number;
+  }> {
+    return this.callTool("sandbox_gc", {});
   }
 
   private notify(method: string, params?: Record<string, unknown>): void {

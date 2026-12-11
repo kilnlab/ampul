@@ -4,10 +4,11 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
 use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -534,12 +535,15 @@ pub struct VmStepOutcome {
 }
 
 /// Live RAII handle to a single warm hardware-isolated MicroVM communicating over `virtio-vsock`.
-/// Zero background daemon: `Drop` cleanly shuts down and reaps the worker process.
+/// Zero background daemon: `Drop` cleanly shuts down and reaps the worker process, and a
+/// parent-death pipe guarantees instant worker termination even if the parent receives `SIGKILL`.
 pub struct VmSession {
     child: Child,
     reader: BufReader<UnixStream>,
     alive: bool,
     boot_ms: u64,
+    max_output_bytes: usize,
+    _pdeath_write_fd: OwnedRawFd,
     _staging_guard: TempDirGuard,
 }
 
@@ -609,19 +613,7 @@ impl VmSession {
 
         let worker_bin = resolve_worker_binary()?;
         let started = Instant::now();
-        let mut child = Command::new(&worker_bin)
-            .arg("__vm-worker")
-            .arg(&spec_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                Error::Vm(format!(
-                    "failed to spawn session worker '{}': {e}",
-                    worker_bin.display()
-                ))
-            })?;
+        let (mut child, pdeath_wfd) = spawn_worker_with_pdeath(&worker_bin, &spec_path, false)?;
 
         let stream = match accept_unix_with_child(&listener, &mut child, boot_timeout) {
             Ok(s) => s,
@@ -658,6 +650,8 @@ impl VmSession {
             reader,
             alive: true,
             boot_ms,
+            max_output_bytes: policy.max_output_bytes.min(usize::MAX as u64) as usize,
+            _pdeath_write_fd: pdeath_wfd,
             _staging_guard: guard,
         })
     }
@@ -766,14 +760,15 @@ impl VmSession {
                 Ok(buf)
             };
 
-        let stdout = match read_exact_vec(&mut self.reader, out_len) {
+        let max_out = self.max_output_bytes;
+        let stdout = match read_exact_capped(&mut self.reader, out_len, max_out) {
             Ok(v) => v,
             Err(e) => {
                 self.terminate_now();
                 return Err(map_session_io_err(e, timeout_ms));
             }
         };
-        let stderr = match read_exact_vec(&mut self.reader, err_len) {
+        let stderr = match read_exact_capped(&mut self.reader, err_len, max_out) {
             Ok(v) => v,
             Err(e) => {
                 self.terminate_now();
@@ -1147,19 +1142,7 @@ where
     // 3. Spawn isolated worker process so krun_start_enter never takes over caller process.
     let worker_bin = resolve_worker_binary()?;
     let started = Instant::now();
-    let mut child = Command::new(&worker_bin)
-        .arg("__vm-worker")
-        .arg(&spec_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            Error::Vm(format!(
-                "failed to spawn worker '{}': {e}",
-                worker_bin.display()
-            ))
-        })?;
+    let (mut child, _pdeath_wfd) = spawn_worker_with_pdeath(&worker_bin, &spec_path, false)?;
 
     let status = if let Some(timeout_ms) = opts.timeout_ms {
         wait_with_timeout(&mut child, Duration::from_millis(timeout_ms))?
@@ -1212,8 +1195,9 @@ where
         .parse()
         .map_err(|e| Error::Vm(format!("invalid guest exit_code: {e}")))?;
 
-    let stdout = fs::read(io_dir.join("stdout.bin")).unwrap_or_default();
-    let stderr = fs::read(io_dir.join("stderr.bin")).unwrap_or_default();
+    let max_out = policy.max_output_bytes.min(usize::MAX as u64) as usize;
+    let stdout = read_file_capped(&io_dir.join("stdout.bin"), max_out);
+    let stderr = read_file_capped(&io_dir.join("stderr.bin"), max_out);
     let opaque_dirs = read_path_set(&io_dir.join("opaque.out"));
     let base_exists = read_path_set(&io_dir.join("base_exists.out"));
     let out_tar_bytes = fs::metadata(&out_tar_path).map(|m| m.len()).unwrap_or(0);
@@ -1330,30 +1314,21 @@ where
 
     let worker_bin = resolve_worker_binary()?;
     let started = Instant::now();
-    let mut child = Command::new(&worker_bin)
-        .arg("__vm-worker")
-        .arg(&spec_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            Error::Vm(format!(
-                "failed to spawn worker '{}': {e}",
-                worker_bin.display()
-            ))
-        })?;
+    let (mut child, _pdeath_wfd) = spawn_worker_with_pdeath(&worker_bin, &spec_path, false)?;
 
     let worker_done = AtomicBool::new(false);
     let secrets_ref = &opts.secrets;
+    let max_out = policy.max_output_bytes.min(usize::MAX as u64) as usize;
 
     let (wait_res, stdout, stderr) = std::thread::scope(|s| {
         let on_out = &mut callbacks.on_stdout;
         let on_err = &mut callbacks.on_stderr;
-        let t_out = s
-            .spawn(|| pump_scrubbed_vsock_stream(&out_listener, &worker_done, secrets_ref, on_out));
-        let t_err = s
-            .spawn(|| pump_scrubbed_vsock_stream(&err_listener, &worker_done, secrets_ref, on_err));
+        let t_out = s.spawn(|| {
+            pump_scrubbed_vsock_stream(&out_listener, &worker_done, secrets_ref, max_out, on_out)
+        });
+        let t_err = s.spawn(|| {
+            pump_scrubbed_vsock_stream(&err_listener, &worker_done, secrets_ref, max_out, on_err)
+        });
 
         let res = if let Some(timeout_ms) = opts.timeout_ms {
             wait_with_timeout(&mut child, Duration::from_millis(timeout_ms))
@@ -1416,6 +1391,7 @@ fn pump_scrubbed_vsock_stream<F>(
     listener: &UnixListener,
     worker_done: &AtomicBool,
     secrets: &BTreeMap<SecretName, SecretValue>,
+    max_bytes: usize,
     cb: &mut F,
 ) -> Vec<u8>
 where
@@ -1438,16 +1414,30 @@ where
 
     let mut scrubber = StreamingScrubber::new(secrets);
     let mut captured = Vec::new();
+    let mut truncated = false;
+    let mut push_capped = |clean: &[u8]| {
+        if clean.is_empty() {
+            return;
+        }
+        cb(clean);
+        if !truncated {
+            let rem = max_bytes.saturating_sub(captured.len());
+            if clean.len() <= rem {
+                captured.extend_from_slice(clean);
+            } else {
+                captured.extend_from_slice(&clean[..rem]);
+                captured.extend_from_slice(OUTPUT_TRUNCATION_NOTICE);
+                truncated = true;
+            }
+        }
+    };
     let mut buf = [0u8; 4096];
     loop {
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 let clean = scrubber.push(&buf[..n]);
-                if !clean.is_empty() {
-                    cb(&clean);
-                    captured.extend_from_slice(&clean);
-                }
+                push_capped(&clean);
             }
             Err(e)
                 if matches!(
@@ -1465,10 +1455,7 @@ where
                             break;
                         }
                         let clean = scrubber.push(&buf[..n]);
-                        if !clean.is_empty() {
-                            cb(&clean);
-                            captured.extend_from_slice(&clean);
-                        }
+                        push_capped(&clean);
                     }
                     break;
                 }
@@ -1477,10 +1464,7 @@ where
         }
     }
     let tail = scrubber.finish();
-    if !tail.is_empty() {
-        cb(&tail);
-        captured.extend_from_slice(&tail);
-    }
+    push_capped(&tail);
     captured
 }
 
@@ -1583,19 +1567,7 @@ where
             None
         };
 
-        let mut child = Command::new(&worker_bin)
-            .arg("__vm-worker")
-            .arg(&spec_path)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .map_err(|e| {
-                Error::Vm(format!(
-                    "failed to spawn interactive shell worker '{}': {e}",
-                    worker_bin.display()
-                ))
-            })?;
+        let (mut child, _pdeath_wfd) = spawn_worker_with_pdeath(&worker_bin, &spec_path, true)?;
 
         let worker_done = AtomicBool::new(false);
         std::thread::scope(|s| {
@@ -1811,8 +1783,237 @@ fn relay_host_winch(listener: &UnixListener, worker_done: &AtomicBool) {
     }
 }
 
+const OUTPUT_TRUNCATION_NOTICE: &[u8] = b"\n[ampul: output truncated]\n";
+
+fn read_file_capped(path: &Path, max_bytes: usize) -> Vec<u8> {
+    let Ok(mut f) = File::open(path) else {
+        return Vec::new();
+    };
+    let total_len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let to_read = (total_len as usize).min(max_bytes);
+    let mut out = vec![0u8; to_read];
+    let mut read_so_far = 0usize;
+    while read_so_far < to_read {
+        match f.read(&mut out[read_so_far..]) {
+            Ok(0) => break,
+            Ok(n) => read_so_far += n,
+            Err(_) => break,
+        }
+    }
+    out.truncate(read_so_far);
+    if total_len > max_bytes as u64 {
+        out.extend_from_slice(OUTPUT_TRUNCATION_NOTICE);
+    }
+    out
+}
+
+fn read_exact_capped(
+    r: &mut BufReader<UnixStream>,
+    total_len: usize,
+    max_bytes: usize,
+) -> std::io::Result<Vec<u8>> {
+    if total_len == 0 {
+        return Ok(Vec::new());
+    }
+    let keep = total_len.min(max_bytes);
+    let mut out = vec![0u8; keep];
+    if keep > 0 {
+        r.read_exact(&mut out)?;
+    }
+    let mut rem = total_len - keep;
+    if rem > 0 {
+        let mut sink = [0u8; 64 * 1024];
+        while rem > 0 {
+            let chunk = rem.min(sink.len());
+            r.read_exact(&mut sink[..chunk])?;
+            rem -= chunk;
+        }
+        out.extend_from_slice(OUTPUT_TRUNCATION_NOTICE);
+    }
+    Ok(out)
+}
+
+/// Spawn `ampul __vm-worker` coupled to a parent-death watchdog pipe.
+/// Holding the returned write-end `OwnedRawFd` ensures that if the parent dies for ANY reason
+/// (including `SIGKILL`), the kernel closes the write end and the worker immediately self-exits
+/// without leaving orphan MicroVM processes on macOS or Linux.
+fn spawn_worker_with_pdeath(
+    worker_bin: &Path,
+    spec_path: &Path,
+    inherit_stdio: bool,
+) -> Result<(Child, OwnedRawFd)> {
+    static PIPE_LOCK: Mutex<()> = Mutex::new(());
+    let (rfd, wfd) = {
+        let _guard = PIPE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut fds = [0 as c_int; 2];
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(Error::Io(std::io::Error::last_os_error()));
+        }
+        for fd in fds {
+            unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFD);
+                if flags >= 0 {
+                    libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                }
+            }
+        }
+        (OwnedRawFd(fds[0]), OwnedRawFd(fds[1]))
+    };
+
+    let raw_rfd = rfd.0;
+    let mut cmd = Command::new(worker_bin);
+    cmd.arg("__vm-worker")
+        .arg(spec_path)
+        .env("AMPUL_PDEATH_FD", raw_rfd.to_string());
+    if inherit_stdio {
+        cmd.stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+    } else {
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+    // SAFETY: `fcntl(F_SETFD, 0)` is async-signal-safe and clears FD_CLOEXEC only on `raw_rfd`
+    // in the forked child right before `execve`, preventing any fd leak to sibling threads' spawns.
+    unsafe {
+        cmd.pre_exec(move || {
+            let flags = libc::fcntl(raw_rfd, libc::F_GETFD);
+            if flags < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::fcntl(raw_rfd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().map_err(|e| {
+        Error::Vm(format!(
+            "failed to spawn worker '{}': {e}",
+            worker_bin.display()
+        ))
+    })?;
+    drop(rfd);
+    Ok((child, wfd))
+}
+
+fn install_parent_death_watchdog() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+    }
+
+    if let Ok(fd_str) = std::env::var("AMPUL_PDEATH_FD") {
+        if let Ok(rfd) = fd_str.trim().parse::<c_int>() {
+            if rfd >= 3 {
+                let _ = std::thread::Builder::new()
+                    .name("ampul-pdeath".into())
+                    .spawn(move || {
+                        let mut b = [0u8; 1];
+                        loop {
+                            let n = unsafe { libc::read(rfd, b.as_mut_ptr().cast(), 1) };
+                            if n == 0 {
+                                unsafe { libc::_exit(137) };
+                            }
+                            if n < 0 {
+                                let err = std::io::Error::last_os_error();
+                                if err.kind() == std::io::ErrorKind::Interrupted {
+                                    continue;
+                                }
+                                unsafe { libc::_exit(137) };
+                            }
+                        }
+                    });
+            }
+        }
+    }
+}
+
+/// Host readiness diagnostics returned by `ampul doctor`.
+#[derive(Clone, Debug, Serialize)]
+pub struct DoctorReport {
+    pub os: String,
+    pub arch: String,
+    pub libkrun_path: Option<String>,
+    pub libkrunfw_path: Option<String>,
+    pub libkrun_loadable: bool,
+    pub hypervisor_ready: bool,
+    pub hypervisor_detail: String,
+    pub cache_dir: String,
+}
+
+/// Probe host hypervisor, libkrun/libkrunfw availability, and cache directory health.
+pub fn diagnose_host() -> DoctorReport {
+    let os = std::env::consts::OS.to_string();
+    let arch = Arch::host().as_str().to_string();
+    let cache_dir_str = cache_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| "(unset)".into());
+
+    let (libkrun_path, libkrunfw_path, libkrun_loadable) = match find_libkrun_paths() {
+        Ok(p) => {
+            let loadable = Libkrun::load().is_ok();
+            (
+                Some(p.krun.display().to_string()),
+                p.krunfw.map(|fw| fw.display().to_string()),
+                loadable,
+            )
+        }
+        Err(_) => (None, None, false),
+    };
+
+    #[cfg(target_os = "macos")]
+    let (hypervisor_ready, hypervisor_detail) = {
+        let exe_ok = std::env::current_exe()
+            .ok()
+            .is_some_and(|p| binary_has_hypervisor_entitlement(&p));
+        let worker_ok = resolve_worker_binary()
+            .ok()
+            .is_some_and(|p| binary_has_hypervisor_entitlement(&p));
+        if exe_ok {
+            (
+                true,
+                "Apple Silicon Hypervisor.framework entitlement present on binary".into(),
+            )
+        } else if worker_ok {
+            (
+                true,
+                "Apple Silicon Hypervisor.framework ready (auto-signed cached worker)".into(),
+            )
+        } else {
+            (
+                false,
+                "Missing com.apple.security.hypervisor entitlement; run ./scripts/sign-macos.sh"
+                    .into(),
+            )
+        }
+    };
+
+    #[cfg(target_os = "linux")]
+    let (hypervisor_ready, hypervisor_detail) = match check_linux_kvm() {
+        Ok(()) => (true, "/dev/kvm readable & writable".into()),
+        Err(e) => (false, e.to_string()),
+    };
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let (hypervisor_ready, hypervisor_detail) = (false, "unsupported host OS".into());
+
+    DoctorReport {
+        os,
+        arch,
+        libkrun_path,
+        libkrunfw_path,
+        libkrun_loadable,
+        hypervisor_ready,
+        hypervisor_detail,
+        cache_dir: cache_dir_str,
+    }
+}
+
 /// Entrypoint for `ampul __vm-worker <spec.json>`. Enters libkrun and never returns on success.
 pub fn run_vm_worker(spec_path: &Path) -> Result<()> {
+    install_parent_death_watchdog();
     let data = fs::read(spec_path)?;
     let spec: WorkerSpec = serde_json::from_slice(&data)?;
 

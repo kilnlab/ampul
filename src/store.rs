@@ -14,6 +14,7 @@ use crate::tree::{
 
 pub const APPLICATION_ID: i32 = 0x414D_5055; // "AMPU"
 pub const FORMAT_VERSION: i32 = 1;
+pub const DEFAULT_MAX_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 
 const CDC_MIN: usize = 16 * 1024;
 const CDC_MAX: usize = 256 * 1024;
@@ -31,12 +32,33 @@ CREATE TABLE meta (
     vcpus           INTEGER NOT NULL DEFAULT 2 CHECK (vcpus >= 1 AND vcpus <= 64),
     ram_mib         INTEGER NOT NULL DEFAULT 256 CHECK (ram_mib >= 64 AND ram_mib <= 65536),
     network_policy  TEXT    NOT NULL DEFAULT 'none' CHECK (network_policy IN ('none', 'host')),
-    active_branch   TEXT    NOT NULL DEFAULT 'main'
+    active_branch   TEXT    NOT NULL DEFAULT 'main',
+    max_output_bytes INTEGER NOT NULL DEFAULT 16777216 CHECK (max_output_bytes >= 4096),
+    default_timeout_ms INTEGER CHECK (default_timeout_ms IS NULL OR default_timeout_ms > 0)
 );
 
 CREATE TABLE secret_decls (
     name            TEXT PRIMARY KEY CHECK (length(name) > 0 AND instr(name, '=') = 0)
 );
+
+CREATE TABLE policy_env (
+    key             TEXT PRIMARY KEY CHECK (length(key) > 0 AND instr(key, '=') = 0),
+    value           TEXT NOT NULL
+);
+
+CREATE TRIGGER trg_policy_env_no_secret
+BEFORE INSERT ON policy_env
+WHEN EXISTS (SELECT 1 FROM secret_decls WHERE name = NEW.key)
+BEGIN
+    SELECT RAISE(ABORT, 'policy_env key conflicts with declared secret');
+END;
+
+CREATE TRIGGER trg_secret_decl_no_policy_env
+BEFORE INSERT ON secret_decls
+WHEN EXISTS (SELECT 1 FROM policy_env WHERE key = NEW.name)
+BEGIN
+    SELECT RAISE(ABORT, 'secret name conflicts with persisted policy_env key');
+END;
 
 CREATE TABLE chunks (
     hash            BLOB PRIMARY KEY CHECK (length(hash) = 32),
@@ -223,6 +245,12 @@ pub struct Policy {
     pub ram_mib: u32,
     pub network: NetworkPolicy,
     pub required_secrets: Vec<SecretName>,
+    /// Persistent non-secret environment variables (strictly disjoint from `required_secrets`).
+    pub env: BTreeMap<String, String>,
+    /// Per-stream (stdout/stderr) capture limit in bytes before clean truncation (min 4096).
+    pub max_output_bytes: u64,
+    /// Optional default per-command timeout in milliseconds (overridden by `RunOptions::timeout_ms`).
+    pub default_timeout_ms: Option<u64>,
 }
 
 impl Default for Policy {
@@ -233,6 +261,9 @@ impl Default for Policy {
             ram_mib: 256,
             network: NetworkPolicy::None,
             required_secrets: Vec::new(),
+            env: BTreeMap::new(),
+            max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
+            default_timeout_ms: None,
         }
     }
 }
@@ -256,6 +287,37 @@ impl Policy {
                 "ram_mib must be 64..=65536, got {}",
                 self.ram_mib
             )));
+        }
+        if self.max_output_bytes < 4096 {
+            return Err(Error::InvalidPolicy(format!(
+                "max_output_bytes must be >= 4096, got {}",
+                self.max_output_bytes
+            )));
+        }
+        if self.default_timeout_ms == Some(0) {
+            return Err(Error::InvalidPolicy(
+                "default_timeout_ms must be > 0 when set".into(),
+            ));
+        }
+        for (k, v) in &self.env {
+            let mut b = k.bytes();
+            let valid_key = matches!(b.next(), Some(c) if c.is_ascii_alphabetic() || c == b'_')
+                && b.all(|c| c.is_ascii_alphanumeric() || c == b'_');
+            if !valid_key {
+                return Err(Error::InvalidPolicy(format!(
+                    "invalid policy env variable name '{k}'"
+                )));
+            }
+            if v.contains('\0') {
+                return Err(Error::InvalidPolicy(format!(
+                    "policy env value for '{k}' cannot contain NUL bytes"
+                )));
+            }
+            if self.required_secrets.iter().any(|s| s.as_str() == k) {
+                return Err(Error::InvalidPolicy(format!(
+                    "env key '{k}' is declared as a required secret and cannot be persisted in policy.env"
+                )));
+            }
         }
         Ok(())
     }
@@ -409,8 +471,8 @@ impl Store {
         tx.execute_batch(SCHEMA_VIEWS_SQL)?;
 
         tx.execute(
-            "INSERT INTO meta (id, format_version, created_at_ms, image_ref, image_digest, arch, workdir, vcpus, ram_mib, network_policy, active_branch)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'main')",
+            "INSERT INTO meta (id, format_version, created_at_ms, image_ref, image_digest, arch, workdir, vcpus, ram_mib, network_policy, active_branch, max_output_bytes, default_timeout_ms)
+             VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'main', ?10, ?11)",
             params![
                 FORMAT_VERSION,
                 now,
@@ -421,6 +483,8 @@ impl Store {
                 i64::from(policy.vcpus),
                 i64::from(policy.ram_mib),
                 policy.network.as_str(),
+                policy.max_output_bytes as i64,
+                policy.default_timeout_ms.map(|v| v as i64),
             ],
         )?;
 
@@ -428,6 +492,12 @@ impl Store {
             tx.execute(
                 "INSERT OR IGNORE INTO secret_decls (name) VALUES (?1)",
                 params![secret.as_str()],
+            )?;
+        }
+        for (k, v) in &policy.env {
+            tx.execute(
+                "INSERT INTO policy_env (key, value) VALUES (?1, ?2)",
+                params![k, v],
             )?;
         }
 
@@ -490,6 +560,19 @@ impl Store {
                 }
             }
         }
+        let mut has_max_out = false;
+        let mut has_def_timeout = false;
+        {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(meta)")?;
+            let cols = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            for c in cols {
+                match c?.as_str() {
+                    "max_output_bytes" => has_max_out = true,
+                    "default_timeout_ms" => has_def_timeout = true,
+                    _ => {}
+                }
+            }
+        }
         let has_views: bool = self
             .conn
             .query_row(
@@ -499,12 +582,50 @@ impl Store {
             )
             .optional()?
             .unwrap_or(false);
+        let has_policy_env: bool = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'policy_env'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
 
-        if !has_parent2 || !has_views {
+        if !has_parent2 || !has_views || !has_max_out || !has_def_timeout || !has_policy_env {
             if !has_parent2 {
                 self.conn.execute_batch(
                     "ALTER TABLE snapshots ADD COLUMN parent2_id BLOB REFERENCES snapshots(id);
                      CREATE INDEX IF NOT EXISTS idx_snapshots_parent2 ON snapshots(parent2_id);",
+                )?;
+            }
+            if !has_max_out {
+                self.conn.execute_batch(
+                    "ALTER TABLE meta ADD COLUMN max_output_bytes INTEGER NOT NULL DEFAULT 16777216;",
+                )?;
+            }
+            if !has_def_timeout {
+                self.conn
+                    .execute_batch("ALTER TABLE meta ADD COLUMN default_timeout_ms INTEGER;")?;
+            }
+            if !has_policy_env {
+                self.conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS policy_env (
+                        key   TEXT PRIMARY KEY CHECK (length(key) > 0 AND instr(key, '=') = 0),
+                        value TEXT NOT NULL
+                     );
+                     CREATE TRIGGER IF NOT EXISTS trg_policy_env_no_secret
+                     BEFORE INSERT ON policy_env
+                     WHEN EXISTS (SELECT 1 FROM secret_decls WHERE name = NEW.key)
+                     BEGIN
+                        SELECT RAISE(ABORT, 'policy_env key conflicts with declared secret');
+                     END;
+                     CREATE TRIGGER IF NOT EXISTS trg_secret_decl_no_policy_env
+                     BEFORE INSERT ON secret_decls
+                     WHEN EXISTS (SELECT 1 FROM policy_env WHERE key = NEW.name)
+                     BEGIN
+                        SELECT RAISE(ABORT, 'secret name conflicts with persisted policy_env key');
+                     END;",
                 )?;
             }
             if !has_views {
@@ -517,16 +638,37 @@ impl Store {
     }
 
     /// Flush WAL frames back into the single `.amp` file so copying it directly is always complete.
+    /// Under concurrent multi-connection access, a busy checkpoint is deferred cleanly to `Drop`.
     pub fn checkpoint(&self) -> Result<()> {
-        self.conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
-        self.wal_dirty.set(false);
-        Ok(())
+        match self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            }) {
+            Ok((0, _, _)) => {
+                self.wal_dirty.set(false);
+                Ok(())
+            }
+            Ok((_, _, _)) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(err, _))
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(Error::Sqlite(e)),
+        }
     }
 
     pub fn meta(&self) -> Result<Meta> {
         let row = self.conn.query_row(
-            "SELECT format_version, created_at_ms, image_ref, image_digest, arch, workdir, vcpus, ram_mib, network_policy, active_branch
+            "SELECT format_version, created_at_ms, image_ref, image_digest, arch, workdir, vcpus, ram_mib, network_policy, active_branch, max_output_bytes, default_timeout_ms
              FROM meta WHERE id = 1",
             [],
             |r| {
@@ -541,10 +683,13 @@ impl Store {
                     r.get::<_, i64>(7)?,
                     r.get::<_, String>(8)?,
                     r.get::<_, String>(9)?,
+                    r.get::<_, i64>(10)?,
+                    r.get::<_, Option<i64>>(11)?,
                 ))
             },
         )?;
         let required_secrets = self.required_secrets()?;
+        let env = self.policy_env()?;
         Ok(Meta {
             format_version: row.0,
             created_at_ms: row.1,
@@ -557,9 +702,25 @@ impl Store {
                 ram_mib: row.7 as u32,
                 network: NetworkPolicy::parse(&row.8)?,
                 required_secrets,
+                env,
+                max_output_bytes: row.10.max(4096) as u64,
+                default_timeout_ms: row.11.and_then(|v| (v > 0).then_some(v as u64)),
             },
             active_branch: row.9,
         })
+    }
+
+    pub fn policy_env(&self) -> Result<BTreeMap<String, String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT key, value FROM policy_env ORDER BY key ASC")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = BTreeMap::new();
+        for r in rows {
+            let (k, v) = r?;
+            out.insert(k, v);
+        }
+        Ok(out)
     }
 
     pub fn required_secrets(&self) -> Result<Vec<SecretName>> {
@@ -578,6 +739,11 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Enforce Secret-Free Invariant: never keep a persisted policy_env value for a secret name.
+        tx.execute(
+            "DELETE FROM policy_env WHERE key = ?1",
+            params![name.as_str()],
+        )?;
         tx.execute(
             "INSERT OR IGNORE INTO secret_decls (name) VALUES (?1)",
             params![name.as_str()],
@@ -593,19 +759,28 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
-            "UPDATE meta SET workdir = ?1, vcpus = ?2, ram_mib = ?3, network_policy = ?4 WHERE id = 1",
+            "UPDATE meta SET workdir = ?1, vcpus = ?2, ram_mib = ?3, network_policy = ?4, max_output_bytes = ?5, default_timeout_ms = ?6 WHERE id = 1",
             params![
                 &policy.workdir,
                 i64::from(policy.vcpus),
                 i64::from(policy.ram_mib),
                 policy.network.as_str(),
+                policy.max_output_bytes as i64,
+                policy.default_timeout_ms.map(|v| v as i64),
             ],
         )?;
+        tx.execute("DELETE FROM policy_env", [])?;
         tx.execute("DELETE FROM secret_decls", [])?;
         for s in &policy.required_secrets {
             tx.execute(
                 "INSERT INTO secret_decls (name) VALUES (?1)",
                 params![s.as_str()],
+            )?;
+        }
+        for (k, v) in &policy.env {
+            tx.execute(
+                "INSERT INTO policy_env (key, value) VALUES (?1, ?2)",
+                params![k, v],
             )?;
         }
         self.wal_dirty.set(true);
@@ -1433,14 +1608,26 @@ impl Store {
     where
         F: FnOnce(&mut BlobWriter<'_>, &DeltaTree) -> Result<DeltaTree>,
     {
-        let branch = self.get_branch(&params_in.branch)?;
-        let parent_snap = self.snapshot(branch.head_id)?;
-        let parent_tree = self.load_tree(parent_snap.tree_hash)?;
         let now = now_ms();
-
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let parent_id_blob: Vec<u8> = tx
+            .query_row(
+                "SELECT head_id FROM branches WHERE name = ?1",
+                params![&params_in.branch],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| Error::BranchNotFound(params_in.branch.clone()))?;
+        let parent_id = slice_to_snap_id(&parent_id_blob)?;
+        let parent_tree_blob: Vec<u8> = tx.query_row(
+            "SELECT t.zstd_data FROM snapshots s JOIN trees t ON t.tree_hash = s.tree_hash WHERE s.id = ?1",
+            params![parent_id.as_slice()],
+            |r| r.get(0),
+        )?;
+        let parent_tree = DeltaTree::decode_zstd(&parent_tree_blob)?;
 
         let new_tree = {
             let mut writer = BlobWriter { tx: &tx };
@@ -1465,13 +1652,8 @@ impl Store {
                 r.get(0)
             })?;
         let command_json = serde_json::to_string(&params_in.command)?;
-        let snap_id = compute_snapshot_id(
-            Some(parent_snap.id),
-            &tree_hash,
-            &command_json,
-            now,
-            next_seq,
-        );
+        let snap_id =
+            compute_snapshot_id(Some(parent_id), &tree_hash, &command_json, now, next_seq);
 
         tx.execute(
             "INSERT INTO snapshots (id, seq, parent_id, created_at_ms, command_json, workdir, exit_code, duration_ms, stdout_hash, stderr_hash, tree_hash, note)
@@ -1479,7 +1661,7 @@ impl Store {
             params![
                 snap_id.as_slice(),
                 next_seq,
-                parent_snap.id.as_slice(),
+                parent_id.as_slice(),
                 now,
                 &command_json,
                 &params_in.workdir,
@@ -1523,6 +1705,96 @@ impl Store {
             allow_unsafe_symlinks,
             |h| self.read_blob(h),
         )
+    }
+
+    /// Export files from `from_ref` (optionally scoped under `guest_prefix`) into a deterministic
+    /// gzip-compressed tarball (`.tar.gz`) written atomically to `dest`. Returns entry count written.
+    pub fn export_tar_gz(
+        &self,
+        from_ref: &str,
+        guest_prefix: Option<&CanonicalPath>,
+        dest: &Path,
+    ) -> Result<usize> {
+        let tree = self.tree_for_ref(from_ref)?;
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let tmp = dest.with_extension(format!("tar.gz.tmp.{}", std::process::id()));
+        let mut count = 0usize;
+        let write_res = (|| -> Result<()> {
+            let file = std::fs::File::create(&tmp)?;
+            let enc = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+            let mut tar = tar::Builder::new(enc);
+            for (path, entry) in &tree.entries {
+                let rel: &str = match guest_prefix {
+                    Some(pref) => {
+                        if path == pref {
+                            continue;
+                        }
+                        let Some(tail) = path.as_str().strip_prefix(pref.as_str()) else {
+                            continue;
+                        };
+                        let Some(trimmed) = tail.strip_prefix('/') else {
+                            continue;
+                        };
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        trimmed
+                    }
+                    None => path.as_str(),
+                };
+                match &entry.kind {
+                    EntryKind::Whiteout => continue,
+                    EntryKind::Dir { .. } => {
+                        let mut hdr = tar::Header::new_gnu();
+                        hdr.set_entry_type(tar::EntryType::Directory);
+                        hdr.set_mode(entry.mode);
+                        hdr.set_uid(u64::from(entry.uid));
+                        hdr.set_gid(u64::from(entry.gid));
+                        hdr.set_size(0);
+                        hdr.set_mtime(0);
+                        tar.append_data(&mut hdr, rel, std::io::empty())?;
+                        count += 1;
+                    }
+                    EntryKind::File { file_hash, .. } => {
+                        let bytes = self.read_blob(*file_hash)?;
+                        let mut hdr = tar::Header::new_gnu();
+                        hdr.set_entry_type(tar::EntryType::Regular);
+                        hdr.set_mode(entry.mode);
+                        hdr.set_uid(u64::from(entry.uid));
+                        hdr.set_gid(u64::from(entry.gid));
+                        hdr.set_size(bytes.len() as u64);
+                        hdr.set_mtime(0);
+                        tar.append_data(&mut hdr, rel, bytes.as_slice())?;
+                        count += 1;
+                    }
+                    EntryKind::Symlink { target } => {
+                        let mut hdr = tar::Header::new_gnu();
+                        hdr.set_entry_type(tar::EntryType::Symlink);
+                        hdr.set_mode(0o777);
+                        hdr.set_uid(u64::from(entry.uid));
+                        hdr.set_gid(u64::from(entry.gid));
+                        hdr.set_size(0);
+                        hdr.set_mtime(0);
+                        tar.append_link(&mut hdr, rel, target)?;
+                        count += 1;
+                    }
+                }
+            }
+            let enc = tar.into_inner()?;
+            let file = enc.finish()?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(e) = write_res {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        std::fs::rename(&tmp, dest)?;
+        Ok(count)
     }
 
     pub fn stats(&self) -> Result<StoreStats> {
@@ -1803,11 +2075,15 @@ impl BlobWriter<'_> {
 }
 
 fn configure_connection(conn: &Connection) -> Result<()> {
+    // Set busy_timeout FIRST so concurrent opens/commits wait cleanly instead of failing immediately.
+    conn.execute_batch("PRAGMA busy_timeout = 15000;")?;
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if !mode.eq_ignore_ascii_case("wal") {
+        let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+    }
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = FULL;
-         PRAGMA foreign_keys = ON;
-         PRAGMA busy_timeout = 5000;",
+        "PRAGMA synchronous = FULL;
+         PRAGMA foreign_keys = ON;",
     )?;
     Ok(())
 }
