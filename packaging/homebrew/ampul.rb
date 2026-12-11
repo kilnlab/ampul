@@ -7,18 +7,18 @@ class Ampul < Formula
   on_macos do
     on_arm do
       url "https://github.com/kilnlab/ampul/releases/download/v#{version}/ampul-aarch64-apple-darwin.tar.gz"
-      sha256 "REPLACE_WITH_MACOS_ARM64_SHA256"
+      sha256 "d9c294ad920310d41293300ce516294bfabccda4292ac48e200d517c7c47fabc"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/kilnlab/ampul/releases/download/v#{version}/ampul-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "REPLACE_WITH_LINUX_X86_64_SHA256"
+      sha256 "9701530fb9d96007a1f866599217c8be89e7b9e41f50c125e9263aaf2934ae23"
     end
     on_arm do
       url "https://github.com/kilnlab/ampul/releases/download/v#{version}/ampul-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "REPLACE_WITH_LINUX_ARM64_SHA256"
+      sha256 "d793e560b9235ffbd8acdcd0aa777ecbe1599a7170baef51b83b951b8b59e83b"
     end
   end
 
