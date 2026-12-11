@@ -1,0 +1,9 @@
+/target
+*.amp
+*.amp-wal
+*.amp-shm
+.DS_Store
+__pycache__/
+*.pyc
+sdks/typescript/dist/
+sdks/typescript/node_modules/

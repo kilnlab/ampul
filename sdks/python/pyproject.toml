@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ampul"
+version = "0.3.0"
+description = "Zero-dependency Python SDK for ampul hardware-isolated single-file MicroVM sandboxes"
+requires-python = ">=3.9"
+license = { text = "Apache-2.0 OR MIT" }
+keywords = ["microvm", "sandbox", "ai-agent", "mcp", "sqlite", "libkrun"]
+dependencies = []
+
+[tool.setuptools]
+py-modules = ["ampul"]

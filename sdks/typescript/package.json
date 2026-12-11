@@ -1,0 +1,25 @@
+{
+  "name": "ampul",
+  "version": "0.3.0",
+  "description": "Zero-dependency TypeScript SDK for ampul hardware-isolated single-file MicroVM sandboxes",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "license": "Apache-2.0 OR MIT",
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.7.0"
+  }
+}
