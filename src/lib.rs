@@ -20,7 +20,7 @@ pub use tree::{
     OciDigest, SecretName, SecretValue, SnapshotId, StreamingScrubber, TreeEntry, hex_encode,
     scrub_secrets,
 };
-pub use vm::{DoctorReport, RunOptions, SessionOptions};
+pub use vm::{DoctorReport, PortForward, RunOptions, SessionOptions};
 
 /// Task definition for `Sandbox::run_parallel` (parallel multi-branch hardware MicroVM fan-out).
 #[derive(Clone, Debug)]
@@ -342,6 +342,7 @@ impl Sandbox {
                                 branch: Some(branch.clone()),
                                 note: task.note.clone(),
                                 network_override: task.network_override,
+                                ports: Vec::new(),
                             };
                             sb.run_with(&task.command, &opts)
                         })();
@@ -751,6 +752,7 @@ impl Sandbox {
             default_workdir,
             policy: meta.policy,
             network,
+            ports: opts.ports.clone(),
             base_erofs,
             image_cfg,
             boot_timeout,
@@ -775,6 +777,7 @@ pub struct SandboxSession<'a> {
     default_workdir: String,
     policy: Policy,
     network: NetworkPolicy,
+    ports: Vec<PortForward>,
     base_erofs: PathBuf,
     image_cfg: ImageConfig,
     boot_timeout: std::time::Duration,
@@ -947,6 +950,7 @@ impl SandboxSession<'_> {
                 &parent_tree,
                 &self.policy,
                 self.network,
+                &self.ports,
                 self.boot_timeout,
                 |h| self.sandbox.store.read_blob(h),
             )?;
@@ -995,6 +999,12 @@ impl SandboxSession<'_> {
                     n.as_str()
                 )));
             }
+        }
+        if !opts.ports.is_empty() && opts.ports != self.ports {
+            return Err(Error::InvalidPolicy(
+                "warm session port forwards must be configured in SessionOptions::ports at session start"
+                    .into(),
+            ));
         }
 
         // Enforce Secret-Free Invariant #2 on every command in the session.
@@ -1483,6 +1493,33 @@ pub struct BuildReport {
     pub steps: Vec<BuildStepReport>,
 }
 
+/// Real-time progress event emitted during `build_ampulfile_with_progress`.
+#[derive(Clone, Debug)]
+pub enum BuildEvent<'a> {
+    /// Base OCI image (or local rootfs tarball) resolved to an immutable digest.
+    BaseResolved {
+        image_ref: &'a str,
+        image_digest: &'a str,
+    },
+    /// About to execute an uncached `Ampulfile` step (`1`-based `index` of `total`).
+    StepStart {
+        index: usize,
+        total: usize,
+        instruction: &'a str,
+    },
+    /// Scrubbed live stdout/stderr chunk emitted by a `RUN` step.
+    StepOutput {
+        index: usize,
+        is_stderr: bool,
+        data: &'a [u8],
+    },
+    /// Step completed (either restored from build cache or freshly built).
+    StepDone {
+        total: usize,
+        report: &'a BuildStepReport,
+    },
+}
+
 /// Build a reproducible single-file `.amp` from a parsed `Ampulfile` with content-addressed
 /// step caching (`~/.ampul/build-cache/`) and warm MicroVM reuse across consecutive `RUN` steps.
 pub fn build_ampulfile(
@@ -1491,8 +1528,24 @@ pub fn build_ampulfile(
     output_path: &Path,
     opts: &BuildOptions,
 ) -> Result<BuildReport> {
+    build_ampulfile_with_progress(ampulfile, context_dir, output_path, opts, |_| {})
+}
+
+/// Same as `build_ampulfile`, invoking `on_event` live as the base image resolves, each step
+/// starts/completes, and `RUN` commands produce output.
+pub fn build_ampulfile_with_progress<F>(
+    ampulfile: &Ampulfile,
+    context_dir: &Path,
+    output_path: &Path,
+    opts: &BuildOptions,
+    mut on_event: F,
+) -> Result<BuildReport>
+where
+    F: FnMut(BuildEvent<'_>) + Send,
+{
     let started = Instant::now();
     let arch = opts.arch.unwrap_or_else(Arch::host);
+    let total_steps = ampulfile.steps.len();
 
     // 1. Resolve immutable base OCI image (or local rootfs tarball relative to context_dir).
     let cached_img = match &ampulfile.from_tar {
@@ -1506,6 +1559,10 @@ pub fn build_ampulfile(
         }
         None => oci::resolve_or_pull(&ampulfile.base_image, arch, false)?,
     };
+    on_event(BuildEvent::BaseResolved {
+        image_ref: &ampulfile.base_image,
+        image_digest: cached_img.digest.as_str(),
+    });
 
     // 2. Precompute deterministic content-addressed BLAKE3 step keys & validate policy progression.
     let mut sim_policy = Policy::default();
@@ -1667,13 +1724,18 @@ pub fn build_ampulfile(
         let cached_file = cache_root.join(format!("{hit_key}.amp"));
         std::fs::copy(&cached_file, &tmp_out)?;
         for (i, step) in ampulfile.steps.iter().take(hit_idx + 1).enumerate() {
-            step_reports.push(BuildStepReport {
+            let report = BuildStepReport {
                 index: i + 1,
                 instruction: step.display_summary(),
                 cached: true,
                 duration_ms: 0,
                 snapshot_id: None,
+            };
+            on_event(BuildEvent::StepDone {
+                total: total_steps,
+                report: &report,
             });
+            step_reports.push(report);
             cache_hits += 1;
         }
         start_idx = hit_idx + 1;
@@ -1693,12 +1755,15 @@ pub fn build_ampulfile(
         )?
     };
 
-    // 5. Execute uncached steps, reusing a warm `SandboxSession` across consecutive RUN steps!
+    // 5. Execute uncached steps, streaming standalone RUNs live over vsock and reusing a warm
+    //    `SandboxSession` across consecutive RUN steps.
     let exec_res = (|| -> Result<()> {
         let mut build_ctx = BuildRecordCtx {
             tmp_out: &tmp_out,
             cache_root: &cache_root,
+            total_steps,
             reports: &mut step_reports,
+            on_event: &mut on_event,
         };
         let mut idx = start_idx;
         while idx < ampulfile.steps.len() {
@@ -1706,6 +1771,12 @@ pub fn build_ampulfile(
             let t0 = Instant::now();
             match step {
                 AmpulStep::Workdir(w) => {
+                    let summary = step.display_summary();
+                    (build_ctx.on_event)(BuildEvent::StepStart {
+                        index: idx + 1,
+                        total: total_steps,
+                        instruction: &summary,
+                    });
                     let mut p = sb.meta()?.policy;
                     p.workdir = w.clone();
                     sb.update_policy(&p)?;
@@ -1747,6 +1818,12 @@ pub fn build_ampulfile(
                     idx += 1;
                 }
                 AmpulStep::Env { key, value } => {
+                    let summary = step.display_summary();
+                    (build_ctx.on_event)(BuildEvent::StepStart {
+                        index: idx + 1,
+                        total: total_steps,
+                        instruction: &summary,
+                    });
                     let mut p = sb.meta()?.policy;
                     p.env.insert(key.clone(), value.clone());
                     sb.update_policy(&p)?;
@@ -1754,6 +1831,12 @@ pub fn build_ampulfile(
                     idx += 1;
                 }
                 AmpulStep::Secret(_name) => {
+                    let summary = step.display_summary();
+                    (build_ctx.on_event)(BuildEvent::StepStart {
+                        index: idx + 1,
+                        total: total_steps,
+                        instruction: &summary,
+                    });
                     // Runtime secret declarations are validated upfront against `policy.env` and
                     // persisted onto the final `.amp` after build-time `RUN` steps finish so
                     // `SECRET OPENAI_API_KEY` can be declared anywhere in `Ampulfile` without
@@ -1762,6 +1845,12 @@ pub fn build_ampulfile(
                     idx += 1;
                 }
                 AmpulStep::Network(net) => {
+                    let summary = step.display_summary();
+                    (build_ctx.on_event)(BuildEvent::StepStart {
+                        index: idx + 1,
+                        total: total_steps,
+                        instruction: &summary,
+                    });
                     let mut p = sb.meta()?.policy;
                     p.network = *net;
                     sb.update_policy(&p)?;
@@ -1774,6 +1863,12 @@ pub fn build_ampulfile(
                     default_timeout_ms,
                     max_output_bytes,
                 } => {
+                    let summary = step.display_summary();
+                    (build_ctx.on_event)(BuildEvent::StepStart {
+                        index: idx + 1,
+                        total: total_steps,
+                        instruction: &summary,
+                    });
                     let mut p = sb.meta()?.policy;
                     if let Some(v) = vcpus {
                         p.vcpus = *v;
@@ -1792,6 +1887,12 @@ pub fn build_ampulfile(
                     idx += 1;
                 }
                 AmpulStep::Copy { src, dest } => {
+                    let summary = step.display_summary();
+                    (build_ctx.on_event)(BuildEvent::StepStart {
+                        index: idx + 1,
+                        total: total_steps,
+                        instruction: &summary,
+                    });
                     let host_src = context_dir.join(src);
                     let (snap, _count) =
                         sb.put_path(&host_src, dest, None, &format!("ampulfile: COPY -> {dest}"))?;
@@ -1805,45 +1906,130 @@ pub fn build_ampulfile(
                     )?;
                     idx += 1;
                 }
-                AmpulStep::Run(_) => {
-                    // Batch consecutive RUN steps into a SINGLE warm MicroVM session!
-                    let mut sess = sb.session()?;
-                    while idx < ampulfile.steps.len() {
-                        let AmpulStep::Run(ref cmd) = ampulfile.steps[idx] else {
-                            break;
-                        };
-                        let st0 = Instant::now();
+                AmpulStep::Run(cmd) => {
+                    let next_is_run = idx + 1 < ampulfile.steps.len()
+                        && matches!(ampulfile.steps[idx + 1], AmpulStep::Run(_));
+                    if !next_is_run {
+                        // Standalone RUN: stream stdout & stderr byte-by-byte live over vsock
+                        // with zero extra MicroVM boots!
+                        let summary = step.display_summary();
+                        let step_num = idx + 1;
+                        (build_ctx.on_event)(BuildEvent::StepStart {
+                            index: step_num,
+                            total: total_steps,
+                            instruction: &summary,
+                        });
                         let run_opts = RunOptions {
                             secrets: opts.secrets.clone(),
-                            note: format!("ampulfile: RUN step {}", idx + 1),
+                            note: format!("ampulfile: RUN step {step_num}"),
                             ..RunOptions::default()
                         };
-                        let out = sess.run_with(["sh", "-ec", cmd], &run_opts)?;
+                        let cb_mtx = std::sync::Mutex::new(&mut *build_ctx.on_event);
+                        let out = sb.run_streaming(
+                            ["sh", "-ec", cmd],
+                            &run_opts,
+                            |chunk| {
+                                let mut cb = cb_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                                cb(BuildEvent::StepOutput {
+                                    index: step_num,
+                                    is_stderr: false,
+                                    data: chunk,
+                                });
+                            },
+                            |chunk| {
+                                let mut cb = cb_mtx.lock().unwrap_or_else(|e| e.into_inner());
+                                cb(BuildEvent::StepOutput {
+                                    index: step_num,
+                                    is_stderr: true,
+                                    data: chunk,
+                                });
+                            },
+                        )?;
                         if out.exit_code != 0 {
-                            let _ = sess.close();
                             return Err(Error::Vm(format!(
-                                "Ampulfile step {} (`RUN {}`) failed with exit code {}\nstdout: {}\nstderr: {}",
-                                idx + 1,
-                                cmd,
+                                "Ampulfile step {step_num} (`RUN {cmd}`) failed with exit code {}\nstdout: {}\nstderr: {}",
                                 out.exit_code,
                                 String::from_utf8_lossy(&out.stdout).trim(),
                                 String::from_utf8_lossy(&out.stderr).trim(),
                             )));
                         }
-                        if let Some(key) = step_keys[idx].as_deref() {
-                            sess.sandbox().store().checkpoint()?;
-                            save_build_cache_entry(build_ctx.tmp_out, build_ctx.cache_root, key)?;
-                        }
-                        build_ctx.reports.push(BuildStepReport {
-                            index: idx + 1,
-                            instruction: ampulfile.steps[idx].display_summary(),
-                            cached: false,
-                            duration_ms: st0.elapsed().as_millis() as u64,
-                            snapshot_id: Some(out.snapshot.short_id()),
-                        });
+                        build_ctx.record(
+                            &sb,
+                            idx,
+                            step,
+                            step_keys[idx].as_deref(),
+                            Some(out.snapshot.short_id()),
+                            t0,
+                        )?;
                         idx += 1;
+                    } else {
+                        // Consecutive RUN steps share a SINGLE warm MicroVM session (~5 ms/step).
+                        let mut sess = sb.session()?;
+                        while idx < ampulfile.steps.len() {
+                            let AmpulStep::Run(ref step_cmd) = ampulfile.steps[idx] else {
+                                break;
+                            };
+                            let step_num = idx + 1;
+                            let summary = ampulfile.steps[idx].display_summary();
+                            (build_ctx.on_event)(BuildEvent::StepStart {
+                                index: step_num,
+                                total: total_steps,
+                                instruction: &summary,
+                            });
+                            let st0 = Instant::now();
+                            let run_opts = RunOptions {
+                                secrets: opts.secrets.clone(),
+                                note: format!("ampulfile: RUN step {step_num}"),
+                                ..RunOptions::default()
+                            };
+                            let out = sess.run_with(["sh", "-ec", step_cmd], &run_opts)?;
+                            if !out.stdout.is_empty() {
+                                (build_ctx.on_event)(BuildEvent::StepOutput {
+                                    index: step_num,
+                                    is_stderr: false,
+                                    data: &out.stdout,
+                                });
+                            }
+                            if !out.stderr.is_empty() {
+                                (build_ctx.on_event)(BuildEvent::StepOutput {
+                                    index: step_num,
+                                    is_stderr: true,
+                                    data: &out.stderr,
+                                });
+                            }
+                            if out.exit_code != 0 {
+                                let _ = sess.close();
+                                return Err(Error::Vm(format!(
+                                    "Ampulfile step {step_num} (`RUN {step_cmd}`) failed with exit code {}\nstdout: {}\nstderr: {}",
+                                    out.exit_code,
+                                    String::from_utf8_lossy(&out.stdout).trim(),
+                                    String::from_utf8_lossy(&out.stderr).trim(),
+                                )));
+                            }
+                            if let Some(key) = step_keys[idx].as_deref() {
+                                sess.sandbox().store().checkpoint()?;
+                                save_build_cache_entry(
+                                    build_ctx.tmp_out,
+                                    build_ctx.cache_root,
+                                    key,
+                                )?;
+                            }
+                            let report = BuildStepReport {
+                                index: step_num,
+                                instruction: summary,
+                                cached: false,
+                                duration_ms: st0.elapsed().as_millis() as u64,
+                                snapshot_id: Some(out.snapshot.short_id()),
+                            };
+                            (build_ctx.on_event)(BuildEvent::StepDone {
+                                total: total_steps,
+                                report: &report,
+                            });
+                            build_ctx.reports.push(report);
+                            idx += 1;
+                        }
+                        sess.close()?;
                     }
-                    sess.close()?;
                 }
             }
         }
@@ -1883,13 +2069,18 @@ pub fn build_ampulfile(
     })
 }
 
-struct BuildRecordCtx<'a> {
+struct BuildRecordCtx<'a, F> {
     tmp_out: &'a Path,
     cache_root: &'a Path,
+    total_steps: usize,
     reports: &'a mut Vec<BuildStepReport>,
+    on_event: &'a mut F,
 }
 
-impl BuildRecordCtx<'_> {
+impl<F> BuildRecordCtx<'_, F>
+where
+    F: FnMut(BuildEvent<'_>),
+{
     fn record(
         &mut self,
         sb: &Sandbox,
@@ -1903,13 +2094,18 @@ impl BuildRecordCtx<'_> {
             sb.store().checkpoint()?;
             save_build_cache_entry(self.tmp_out, self.cache_root, key)?;
         }
-        self.reports.push(BuildStepReport {
+        let report = BuildStepReport {
             index: idx + 1,
             instruction: step.display_summary(),
             cached: false,
             duration_ms: t0.elapsed().as_millis() as u64,
             snapshot_id,
+        };
+        (self.on_event)(BuildEvent::StepDone {
+            total: self.total_steps,
+            report: &report,
         });
+        self.reports.push(report);
         Ok(())
     }
 }

@@ -4,7 +4,10 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
-use ampul::{Error, NetworkPolicy, Policy, RunOptions, Sandbox, SecretName, SecretValue, oci, vm};
+use ampul::{
+    Ampulfile, BuildEvent, BuildOptions, Error, NetworkPolicy, Policy, PortForward, RunOptions,
+    Sandbox, SecretName, SecretValue, SessionOptions, build_ampulfile_with_progress, oci, vm,
+};
 
 fn vm_available() -> bool {
     if vm::find_libkrun_paths().is_err() {
@@ -2553,4 +2556,301 @@ fn microvm_mcp_v4_write_file_parallel_exec_and_gc() {
 
     drop(stdin);
     assert!(child.wait().expect("wait").success());
+}
+
+fn pick_free_localhost_port() -> u16 {
+    let l = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    l.local_addr().expect("local_addr").port()
+}
+
+fn http_get_localhost(port: u16, path: &str) -> std::io::Result<String> {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(4)))?;
+    s.set_write_timeout(Some(std::time::Duration::from_secs(4)))?;
+    let req = format!("GET {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    s.write_all(req.as_bytes())?;
+    let mut raw = String::new();
+    s.read_to_string(&mut raw)?;
+    Ok(raw)
+}
+
+#[test]
+fn microvm_airgapped_port_forward_concurrent_http_and_no_egress() {
+    if !require_or_skip() {
+        return;
+    }
+    let td = TempDir::new().expect("td");
+    let amp = td.path().join("pf_airgap.amp");
+    let mut sb = Sandbox::create(
+        &amp,
+        "python:3.12-alpine",
+        Policy {
+            network: NetworkPolicy::None,
+            ..Policy::default()
+        },
+    )
+    .expect("create python airgapped sandbox");
+
+    let host_port = pick_free_localhost_port();
+    let server_py = r#"
+import http.server, socket, socketserver, threading, time
+
+# Prove outbound internet egress is STILL blocked under network=none!
+egress_blocked = False
+try:
+    s = socket.create_connection(("1.1.1.1", 80), timeout=1.0)
+    s.close()
+except OSError:
+    egress_blocked = True
+assert egress_blocked, "expected network=none to block 1.1.1.1:80"
+
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = (f"AIRGAP_OK:{self.path}:" + ("Z" * 8192)).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *a):
+        pass
+
+srv = socketserver.ThreadingTCPServer(("127.0.0.1", 8000), H)
+srv.allow_reuse_address = True
+t = threading.Thread(target=srv.serve_forever, daemon=True)
+t.start()
+print("PF_SERVER_READY", flush=True)
+time.sleep(2.2)
+srv.shutdown()
+"#;
+
+    let ready = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ready_cb = std::sync::Arc::clone(&ready);
+    let opts = RunOptions {
+        ports: vec![PortForward {
+            host_port,
+            guest_port: 8000,
+        }],
+        ..RunOptions::default()
+    };
+
+    let (run_res, responses) = std::thread::scope(|scope| {
+        let ready_wait = std::sync::Arc::clone(&ready);
+        let client_handle = scope.spawn(move || {
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            while !ready_wait.load(std::sync::atomic::Ordering::SeqCst) {
+                assert!(
+                    Instant::now() < deadline,
+                    "guest server never printed ready"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            // Fire 5 concurrent HTTP requests into the airgapped MicroVM over virtio-vsock.
+            std::thread::scope(|cscope| {
+                let hs: Vec<_> = (0..5)
+                    .map(|i| {
+                        cscope.spawn(move || {
+                            let path = format!("/item/{i}");
+                            let raw = http_get_localhost(host_port, &path)
+                                .unwrap_or_else(|e| panic!("HTTP req {i} failed: {e}"));
+                            let expected_body = format!("AIRGAP_OK:{path}:{}", "Z".repeat(8192));
+                            assert!(
+                                raw.starts_with("HTTP/1.0 200 OK"),
+                                "bad status on req {i}: {}",
+                                &raw[..raw.len().min(80)]
+                            );
+                            assert!(
+                                raw.ends_with(&expected_body),
+                                "body mismatch on req {i}: len={}",
+                                raw.len()
+                            );
+                            raw.len()
+                        })
+                    })
+                    .collect();
+                hs.into_iter()
+                    .map(|h| h.join().expect("req"))
+                    .collect::<Vec<_>>()
+            })
+        });
+
+        let res = sb.run_streaming(
+            ["python3", "-c", server_py],
+            &opts,
+            move |chunk| {
+                if std::str::from_utf8(chunk).is_ok_and(|s| s.contains("PF_SERVER_READY")) {
+                    ready_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+            |_err| {},
+        );
+        let resps = client_handle.join().expect("clients");
+        (res, resps)
+    });
+
+    let out = run_res.expect("airgapped port forward run");
+    assert_eq!(
+        out.exit_code,
+        0,
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(responses.len(), 5);
+    assert!(responses.iter().all(|&n| n > 8200));
+
+    // Host TCP port MUST be immediately unbound once `run_streaming` returns.
+    let rebind = std::net::TcpListener::bind(("127.0.0.1", host_port));
+    assert!(
+        rebind.is_ok(),
+        "host port {host_port} was not released immediately on exit: {:?}",
+        rebind.err()
+    );
+    assert_eq!(sb.verify().expect("verify").sqlite_integrity, "ok");
+}
+
+#[test]
+fn microvm_warm_session_port_forward_and_streaming_build_progress() {
+    if !require_or_skip() {
+        return;
+    }
+    let td = TempDir::new().expect("td");
+    let amp = td.path().join("sess_pf.amp");
+    let mut sb = Sandbox::create(
+        &amp,
+        "python:3.12-alpine",
+        Policy {
+            network: NetworkPolicy::None,
+            ..Policy::default()
+        },
+    )
+    .expect("create python sandbox");
+
+    let host_port = pick_free_localhost_port();
+    {
+        let mut sess = sb
+            .session_with(&SessionOptions {
+                ports: vec![PortForward {
+                    host_port,
+                    guest_port: 8001,
+                }],
+                ..SessionOptions::default()
+            })
+            .expect("start warm session with port forward");
+
+        // Step 1: write and start background HTTP server inside the airgapped warm MicroVM.
+        let r1 = sess
+            .run([
+                "sh",
+                "-ec",
+                concat!(
+                    "cat <<'PY' > /tmp/srv.py\n",
+                    "import http.server, socketserver\n",
+                    "class H(http.server.BaseHTTPRequestHandler):\n",
+                    "    def do_GET(self):\n",
+                    "        b = b'WARM_SESS_PF_OK'\n",
+                    "        self.send_response(200)\n",
+                    "        self.send_header('Content-Length', str(len(b)))\n",
+                    "        self.end_headers()\n",
+                    "        self.wfile.write(b)\n",
+                    "    def log_message(self, *a): pass\n",
+                    "socketserver.TCPServer.allow_reuse_address = True\n",
+                    "socketserver.TCPServer(('127.0.0.1', 8001), H).serve_forever()\n",
+                    "PY\n",
+                    "python3 /tmp/srv.py </dev/null >/dev/null 2>&1 &\n",
+                ),
+            ])
+            .expect("start server");
+        assert_eq!(r1.exit_code, 0);
+
+        // Wait for python server to bind 8001 (generous deadline under parallel test load), then fetch!
+        let mut got = String::new();
+        let deadline = Instant::now() + std::time::Duration::from_secs(8);
+        while Instant::now() < deadline {
+            if let Ok(raw) = http_get_localhost(host_port, "/ping") {
+                if raw.ends_with("WARM_SESS_PF_OK") {
+                    got = raw;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            got.ends_with("WARM_SESS_PF_OK"),
+            "failed to query warm session server over -p: got='{got}'"
+        );
+
+        // Step 2: mutate a file inside the SAME warm MicroVM while the background server keeps
+        // `/run/merged` busy (proves non-rotating EBUSY safety + persistent port forward!).
+        let r2 = sess
+            .run([
+                "sh",
+                "-ec",
+                "echo WARM_STEP_2 > /tmp/step2.txt && cat /tmp/step2.txt",
+            ])
+            .expect("step 2");
+        assert_eq!(r2.exit_code, 0);
+        assert_eq!(r2.stdout, b"WARM_STEP_2\n");
+
+        // Second HTTP request still works after mutating step 2!
+        let got2 = http_get_localhost(host_port, "/ping2").expect("second req");
+        assert!(got2.ends_with("WARM_SESS_PF_OK"));
+    }
+    // Warm session dropped -> host port immediately freed AND step 2 file persisted in `.amp`!
+    assert!(std::net::TcpListener::bind(("127.0.0.1", host_port)).is_ok());
+    assert_eq!(
+        sb.read_file("HEAD", "/tmp/step2.txt").expect("read step2"),
+        b"WARM_STEP_2\n"
+    );
+
+    // Verify `build_ampulfile_with_progress` streams BaseResolved + StepStart + live StepOutput + StepDone.
+    let ctx = td.path().join("build_ctx");
+    std::fs::create_dir_all(&ctx).expect("mkdir ctx");
+    let af = Ampulfile::parse(
+        "FROM alpine:3.21\nWORKDIR /work\nRUN echo 'BUILD_LIVE_1'; sleep 0.2; echo 'BUILD_LIVE_2'\n",
+    )
+    .expect("parse af");
+    let out_amp = td.path().join("stream_build.amp");
+    let mut base_seen = false;
+    let mut starts = 0usize;
+    let mut dones = 0usize;
+    let mut tick1_at: Option<Instant> = None;
+    let mut tick2_at: Option<Instant> = None;
+    let mut out_accum = String::new();
+
+    let rep1 = build_ampulfile_with_progress(
+        &af,
+        &ctx,
+        &out_amp,
+        &BuildOptions {
+            no_cache: true,
+            ..BuildOptions::default()
+        },
+        |ev| match ev {
+            BuildEvent::BaseResolved { .. } => base_seen = true,
+            BuildEvent::StepStart { .. } => starts += 1,
+            BuildEvent::StepOutput { data, .. } => {
+                out_accum.push_str(&String::from_utf8_lossy(data));
+                if tick1_at.is_none() && out_accum.contains("BUILD_LIVE_1") {
+                    tick1_at = Some(Instant::now());
+                }
+                if tick2_at.is_none() && out_accum.contains("BUILD_LIVE_2") {
+                    tick2_at = Some(Instant::now());
+                }
+            }
+            BuildEvent::StepDone { .. } => dones += 1,
+        },
+    )
+    .expect("streaming build");
+    assert!(base_seen, "expected BaseResolved event");
+    assert_eq!(starts, 2);
+    assert_eq!(dones, 2);
+    assert_eq!(rep1.steps.len(), 2);
+    let dt = tick2_at
+        .expect("tick2")
+        .duration_since(tick1_at.expect("tick1"))
+        .as_millis();
+    assert!(
+        dt >= 150,
+        "expected >= 150 ms live gap between BUILD_LIVE_1 and BUILD_LIVE_2, got {dt} ms"
+    );
 }

@@ -43,6 +43,7 @@ class AmpulSandbox:
         image: Optional[str] = None,
         branch: Optional[str] = None,
         network: Optional[str] = None,
+        ports: Sequence[str] = (),
         secrets: Sequence[str] = (),
         ampul_bin: str = "ampul",
     ) -> None:
@@ -50,6 +51,7 @@ class AmpulSandbox:
         self._image = image
         self._branch = branch
         self._network = network
+        self._ports = list(ports)
         self._secrets = list(secrets)
         self._bin = ampul_bin
         self._proc: Optional[subprocess.Popen[str]] = None
@@ -65,6 +67,7 @@ class AmpulSandbox:
         vcpus: int = 2,
         ram_mib: int = 256,
         network: str = "none",
+        ports: Sequence[str] = (),
         secrets: Sequence[str] = (),
         ampul_bin: str = "ampul",
     ) -> "AmpulSandbox":
@@ -90,7 +93,7 @@ class AmpulSandbox:
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if proc.returncode != 0:
             raise AmpulError(proc.stderr.strip() or proc.stdout.strip() or f"init failed ({proc.returncode})")
-        return cls(path, secrets=secrets, ampul_bin=ampul_bin)
+        return cls(path, ports=ports, secrets=secrets, ampul_bin=ampul_bin)
 
     @classmethod
     def build(
@@ -126,6 +129,8 @@ class AmpulSandbox:
             cmd.extend(["--branch", self._branch])
         if self._network is not None:
             cmd.extend(["--network", self._network])
+        for p in self._ports:
+            cmd.extend(["--publish", p])
         for s in self._secrets:
             cmd.extend(["--secret", s])
         self._proc = subprocess.Popen(
@@ -141,7 +146,7 @@ class AmpulSandbox:
             {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {},
-                "clientInfo": {"name": "ampul-python", "version": "0.4.0"},
+                "clientInfo": {"name": "ampul-python", "version": "0.5.0"},
             },
         )
         self._notify("notifications/initialized")

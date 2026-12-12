@@ -13,6 +13,7 @@ export interface AmpulOptions {
   image?: string;
   branch?: string;
   network?: "none" | "host";
+  ports?: string[];
   secrets?: string[];
   ampulBin?: string;
 }
@@ -98,6 +99,9 @@ export class AmpulSandbox {
     if (this.opts.image) args.push("--image", this.opts.image);
     if (this.opts.branch) args.push("--branch", this.opts.branch);
     if (this.opts.network) args.push("--network", this.opts.network);
+    for (const p of this.opts.ports ?? []) {
+      args.push("--publish", p);
+    }
     for (const s of this.opts.secrets ?? []) {
       args.push("--secret", s);
     }
@@ -139,7 +143,7 @@ export class AmpulSandbox {
     await this.rpc("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: {},
-      clientInfo: { name: "ampul-typescript", version: "0.4.0" },
+      clientInfo: { name: "ampul-typescript", version: "0.5.0" },
     });
     this.notify("notifications/initialized");
     return this;

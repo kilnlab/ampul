@@ -7,9 +7,9 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
 use ampul::{
-    Ampulfile, ApplyAction, Arch, BuildOptions, DiffItem, EntryKind, Error, NetworkPolicy,
-    ParallelTask, Policy, Result, RunOptions, Sandbox, SandboxSession, SecretName, SecretValue,
-    SessionOptions, build_ampulfile, hex_encode, oci, vm,
+    Ampulfile, ApplyAction, Arch, BuildEvent, BuildOptions, DiffItem, EntryKind, Error,
+    NetworkPolicy, ParallelTask, Policy, PortForward, Result, RunOptions, Sandbox, SandboxSession,
+    SecretName, SecretValue, SessionOptions, build_ampulfile_with_progress, hex_encode, oci, vm,
 };
 
 #[derive(Parser)]
@@ -93,6 +93,9 @@ enum Cmd {
         /// Temporarily override network policy (none | host)
         #[arg(long)]
         network: Option<String>,
+        /// Forward host 127.0.0.1:HOST_PORT -> guest 127.0.0.1:GUEST_PORT over virtio-vsock (works even with network=none)
+        #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
+        ports: Vec<String>,
         /// Optional note stored on the snapshot
         #[arg(long, default_value = "")]
         note: String,
@@ -123,6 +126,9 @@ enum Cmd {
         /// Temporarily override network policy (none | host)
         #[arg(long)]
         network: Option<String>,
+        /// Forward host 127.0.0.1:HOST_PORT -> guest 127.0.0.1:GUEST_PORT over virtio-vsock (works even with network=none)
+        #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
+        ports: Vec<String>,
         /// Optional note stored on the snapshot
         #[arg(long, default_value = "")]
         note: String,
@@ -153,6 +159,9 @@ enum Cmd {
         /// Temporarily override network policy (none | host)
         #[arg(long)]
         network: Option<String>,
+        /// Forward host 127.0.0.1:HOST_PORT -> guest 127.0.0.1:GUEST_PORT over virtio-vsock (works even with network=none)
+        #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
+        ports: Vec<String>,
         /// Continue executing remaining commands even if a command exits non-zero
         #[arg(long)]
         continue_on_error: bool,
@@ -429,6 +438,9 @@ enum Cmd {
         /// Temporarily override network policy (none | host)
         #[arg(long)]
         network: Option<String>,
+        /// Forward host 127.0.0.1:HOST_PORT -> guest 127.0.0.1:GUEST_PORT over virtio-vsock (works even with network=none)
+        #[arg(short = 'p', long = "publish", value_name = "HOST:GUEST")]
+        ports: Vec<String>,
         /// Inject secret(s) by env var NAME from host environment into `sandbox_exec` calls
         #[arg(long = "secret")]
         secrets: Vec<String>,
@@ -473,9 +485,18 @@ fn dispatch(cli: Cli) -> Result<u8> {
             image,
             branch,
             network,
+            ports,
             secrets,
         } => {
-            run_mcp_server(&file, image.as_deref(), branch, network, &secrets)?;
+            let parsed_ports = parse_port_forwards(&ports)?;
+            run_mcp_server(
+                &file,
+                image.as_deref(),
+                branch,
+                network,
+                &parsed_ports,
+                &secrets,
+            )?;
             Ok(0)
         }
         Cmd::Pull {
@@ -591,6 +612,7 @@ fn dispatch(cli: Cli) -> Result<u8> {
             secrets,
             timeout,
             network,
+            ports,
             note,
             no_stream,
             command,
@@ -598,6 +620,7 @@ fn dispatch(cli: Cli) -> Result<u8> {
             let mut sb = Sandbox::open(&file)?;
             let env_map = parse_env_pairs(&envs)?;
             let secret_map = resolve_secret_map(&secrets)?;
+            let parsed_ports = parse_port_forwards(&ports)?;
             let network_override = match network {
                 Some(n) => Some(NetworkPolicy::parse(&n)?),
                 None => None,
@@ -613,6 +636,7 @@ fn dispatch(cli: Cli) -> Result<u8> {
                 branch,
                 note,
                 network_override,
+                ports: parsed_ports,
             };
             let out = if json_mode {
                 let res = sb.run_with(command, &opts)?;
@@ -657,12 +681,14 @@ fn dispatch(cli: Cli) -> Result<u8> {
             envs,
             secrets,
             network,
+            ports,
             note,
             command,
         } => {
             let mut sb = Sandbox::open(&file)?;
             let env_map = parse_env_pairs(&envs)?;
             let secret_map = resolve_secret_map(&secrets)?;
+            let parsed_ports = parse_port_forwards(&ports)?;
             let network_override = match network {
                 Some(n) => Some(NetworkPolicy::parse(&n)?),
                 None => None,
@@ -675,6 +701,7 @@ fn dispatch(cli: Cli) -> Result<u8> {
                 branch,
                 note,
                 network_override,
+                ports: parsed_ports,
             };
             let cmd_opt = if command.is_empty() {
                 None
@@ -692,12 +719,14 @@ fn dispatch(cli: Cli) -> Result<u8> {
             secrets,
             timeout,
             network,
+            ports,
             continue_on_error,
             cmds,
         } => {
             let mut sb = Sandbox::open(&file)?;
             let env_map = parse_env_pairs(&envs)?;
             let secret_map = resolve_secret_map(&secrets)?;
+            let parsed_ports = parse_port_forwards(&ports)?;
             let network_override = match network {
                 Some(n) => Some(NetworkPolicy::parse(&n)?),
                 None => None,
@@ -724,6 +753,7 @@ fn dispatch(cli: Cli) -> Result<u8> {
                 workdir: workdir.clone(),
                 network_override,
                 boot_timeout_ms: None,
+                ports: parsed_ports,
             };
             let mut sess = sb.session_with(&sess_opts)?;
             let boot_ms = sess.boot_ms();
@@ -739,6 +769,7 @@ fn dispatch(cli: Cli) -> Result<u8> {
                     branch: None,
                     note: String::new(),
                     network_override: None,
+                    ports: Vec::new(),
                 };
                 let out = sess.run_with(["sh", "-c", &script], &run_opts)?;
                 if json_mode {
@@ -1489,27 +1520,71 @@ fn dispatch(cli: Cli) -> Result<u8> {
                 secrets: secret_map,
                 keep_failed,
             };
-            let report = build_ampulfile(&parsed, &context, &output, &opts)?;
+            let report = if json_mode {
+                build_ampulfile_with_progress(&parsed, &context, &output, &opts, |_| {})?
+            } else {
+                let mut saw_output_without_nl = false;
+                build_ampulfile_with_progress(&parsed, &context, &output, &opts, |ev| match ev {
+                    BuildEvent::BaseResolved {
+                        image_ref,
+                        image_digest,
+                    } => {
+                        let short_dig = &image_digest[..image_digest.len().min(19)];
+                        let mut out = std::io::stdout().lock();
+                        let _ = writeln!(out, "FROM {image_ref} ({short_dig})");
+                        let _ = out.flush();
+                    }
+                    BuildEvent::StepStart {
+                        index,
+                        total,
+                        instruction,
+                    } => {
+                        if instruction.starts_with("RUN ") {
+                            let mut out = std::io::stdout().lock();
+                            let _ = writeln!(out, "  [{index}/{total}] START  {instruction}");
+                            let _ = out.flush();
+                        }
+                    }
+                    BuildEvent::StepOutput {
+                        is_stderr, data, ..
+                    } => {
+                        if !data.is_empty() {
+                            saw_output_without_nl = !data.ends_with(b"\n");
+                            if is_stderr {
+                                let mut err = std::io::stderr().lock();
+                                let _ = err.write_all(data);
+                                let _ = err.flush();
+                            } else {
+                                let mut out = std::io::stdout().lock();
+                                let _ = out.write_all(data);
+                                let _ = out.flush();
+                            }
+                        }
+                    }
+                    BuildEvent::StepDone { total, report: st } => {
+                        let mut out = std::io::stdout().lock();
+                        if saw_output_without_nl {
+                            let _ = writeln!(out);
+                            saw_output_without_nl = false;
+                        }
+                        let tag = if st.cached { "CACHED" } else { "BUILT " };
+                        let snap = st
+                            .snapshot_id
+                            .as_deref()
+                            .map(|s| format!(" [{s}]"))
+                            .unwrap_or_default();
+                        let _ = writeln!(
+                            out,
+                            "  [{}/{}] {} ({:>4}ms){}  {}",
+                            st.index, total, tag, st.duration_ms, snap, st.instruction
+                        );
+                        let _ = out.flush();
+                    }
+                })?
+            };
             if json_mode {
                 emit_json(&serde_json::to_value(&report)?)?;
                 return Ok(0);
-            }
-            for step in &report.steps {
-                let tag = if step.cached { "CACHED" } else { "BUILT " };
-                let snap = step
-                    .snapshot_id
-                    .as_deref()
-                    .map(|s| format!(" [{s}]"))
-                    .unwrap_or_default();
-                println!(
-                    "  [{}/{}] {} ({:>4}ms){}  {}",
-                    step.index,
-                    report.steps.len(),
-                    tag,
-                    step.duration_ms,
-                    snap,
-                    step.instruction
-                );
             }
             println!(
                 "built {} ({} @ {}, {} steps, {} cached, {} ms)",
@@ -1930,6 +2005,7 @@ fn run_mcp_server(
     image: Option<&str>,
     branch: Option<String>,
     network: Option<String>,
+    ports: &[PortForward],
     secrets: &[String],
 ) -> Result<()> {
     let mut sb = if file.is_file() {
@@ -1959,6 +2035,7 @@ fn run_mcp_server(
         workdir: None,
         network_override,
         boot_timeout_ms: None,
+        ports: ports.to_vec(),
     };
     let mut sess = sb.session_lazy(&sess_opts)?;
 
@@ -2101,6 +2178,7 @@ fn handle_mcp_tool(
                 branch: None,
                 note,
                 network_override: None,
+                ports: Vec::new(),
             };
             let out = match sess.run_with(["sh", "-c", cmd], &opts) {
                 Ok(o) => o,
@@ -2563,6 +2641,10 @@ fn parse_env_pairs(envs: &[String]) -> Result<BTreeMap<String, String>> {
         env_map.insert(k.to_string(), v.to_string());
     }
     Ok(env_map)
+}
+
+fn parse_port_forwards(specs: &[String]) -> Result<Vec<PortForward>> {
+    specs.iter().map(|s| PortForward::parse(s)).collect()
 }
 
 fn resolve_secret_map(secrets: &[String]) -> Result<BTreeMap<SecretName, SecretValue>> {

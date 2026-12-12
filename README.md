@@ -2,14 +2,17 @@
 
 **The hardware-isolated Linux MicroVM sandbox stored in a single portable SQLite file — Docker for the AI Agent era.**
 
+![ampul v0.5 demo](docs/demo.svg)
+
 No Docker daemon. No cloud sandbox lock-in. No multi-file QCOW2 state directories.  
 An `.amp` file is a standard SQLite 3 WAL database containing only your sandbox's filesystem delta (content-addressed BLAKE3 FastCDC chunks + zstd), full command timeline, multi-branch snapshot DAG, human-readable SQLite views (`v_timeline`, `v_branches`, `v_changes`), and portable execution policy pinned to an immutable OCI image digest.
 
 - **True hardware isolation** via Linux KVM / macOS Apple Silicon `Hypervisor.framework` (`libkrun`), airgapped (`network=none`) by default.
-- **Declarative `Ampulfile` + cached `ampul build`**: Dockerfile-style reproducible environments with content-addressed BLAKE3 layer caching (**8.4 ms** full cache hit, warm VM reuse across consecutive `RUN` steps, zero BuildKit daemon).
-- **~4.9 ms warm command execution** over `virtio-vsock` with automatic `O(dirty)` ACID commits, plus **parallel Best-of-N MicroVM fan-out (`ampul eval` / `run_parallel` / `sandbox_parallel_exec`)**: 4 concurrent hardware MicroVMs committing to one `.amp` in **343 ms wall clock** (**85.7 ms/branch**).
-- **Production guardrails built-in**: parent-death pipe watchdog kills orphan VMs in **~31 ms** even if the parent process receives `kill -9`, bounded stdout/stderr output caps prevent OOM, SQLite triggers physically block persisting declared secrets into `policy.env`, and `ampul doctor --smoke` diagnoses host readiness in one command.
-- **Zero-copy DAG branching, time-travel rollback, and 3-way LCA merge** inside a single `.amp` file (`0.11–0.21 ms` offline, zero VM boot).
+- **Airgapped local port forwarding (`-p HOST:GUEST`) over `virtio-vsock`**: preview guest web apps and APIs on host `127.0.0.1:<HOST>` even with `network=none` (zero outbound internet egress) across `ampul run`, `shell`, `batch`, `mcp`, and the Rust/Python/TypeScript SDKs.
+- **Declarative `Ampulfile` + live-streaming cached `ampul build`**: Dockerfile-style reproducible environments with content-addressed BLAKE3 layer caching (**8.4 ms** full cache hit, live byte-by-byte `RUN` streaming, warm VM reuse across consecutive `RUN` steps, zero BuildKit daemon).
+- **~5 ms warm command execution** over `virtio-vsock` with automatic `O(dirty)` ACID commits, plus **parallel Best-of-N MicroVM fan-out (`ampul eval` / `run_parallel` / `sandbox_parallel_exec`)**: 4 concurrent hardware MicroVMs committing to one `.amp` in **261–343 ms wall clock**.
+- **Production guardrails built-in**: parent-death pipe watchdog kills orphan VMs in **~31 ms** even if the parent process receives `kill -9`, bounded stdout/stderr output caps prevent OOM, SQLite triggers physically block persisting declared secrets into `policy.env`, and `ampul doctor --smoke` diagnoses host readiness in one command. See [SECURITY.md](SECURITY.md) for the full threat model.
+- **Zero-copy DAG branching, time-travel rollback, and 3-way LCA merge** inside a single `.amp` file (`0.12–0.25 ms` offline, zero VM boot).
 - **Built-in MCP server (`ampul mcp`, 13 tools)**, global `--json` CLI output, and zero-dependency **Python / TypeScript / Rust** APIs.
 - **Zero guest `tmpfs` RAM for large deltas**: historical deltas `>= 1 MiB` hydrate via read-only `/dev/vdb` EROFS (`Shmem = 0 KiB`, proven with 80 MiB inside a 128 MiB RAM VM).
 
@@ -26,6 +29,7 @@ An `.amp` file is a standard SQLite 3 WAL database containing only your sandbox'
 | **Parallel Best-of-N branches** | **Built-in (`343 ms` for 4 parallel VMs)** | Manual containers | External orchestrator | Multiple remote VMs | No |
 | **Zero-copy DAG fork / rollback / LCA merge** | **Built-in (`< 0.25 ms` offline)** | No (linear `docker commit`) | External snapshot tooling | Partial / API-managed | No |
 | **Warm command + ACID snapshot** | **4.87 ms median** (`virtio-vsock`) | ~50–150 ms (`exec`, no snap) | Custom guest agent | Network RTT + remote exec | SSH / socket, no snap |
+| **Airgapped local `-p` port forward** | **Yes (`virtio-vsock`, works with `network=none`)** | Requires bridge/host net | Manual vsock proxy | Public HTTPS proxy | Host VM bridge |
 | **Secret-Free shareable artifact** | **DB-enforced + live scrubbed** | Env/layers easily leaked | Manual | Remote only | Full disk image |
 | **Built-in AI Agent MCP server** | **Yes (`ampul mcp`, 13 tools)** | No | No | External SDK/MCP | No |
 | **Native Apple Silicon + Linux** | **Yes** | Linux VM wrapper on macOS | Linux KVM only | Cloud API | macOS VM wrapper |
@@ -129,6 +133,9 @@ sqlite3 -header -column bug.amp "SELECT * FROM v_changes;"
 # Interactive Linux terminal (raw TTY, Ctrl-C, colors, live SIGWINCH); auto-commits on exit:
 ampul shell bug.amp
 
+# Airgapped local preview (`network=none`, zero internet egress) via virtio-vsock `-p`:
+ampul run bug.amp -p 8080:8000 -- python3 -m http.server 8000
+
 # Parallel Best-of-N evaluation across simultaneous MicroVMs, LCA 3-way merge, GC, export & apply:
 ampul eval bug.amp --from main \
   -b fix-a='printf "bad\n" > /workspace/config.txt && /workspace/check.sh' \
@@ -198,6 +205,8 @@ See [examples/agent_tree_search.rs](examples/agent_tree_search.rs) (`cargo run -
 │   │     across arbitrary chunk boundaries & bounded by max_output_bytes│   │
 │   │   • Interactive shell: raw TTY on hvc0 + live SIGWINCH relay       │   │
 │   │     over vsock 5203 -> ioctl(1, TIOCSWINSZ)                        │   │
+│   │   • Airgapped `-p` tunnel: host 127.0.0.1:H <-> vsock 5300/5301    │   │
+│   │     <-> guest 127.0.0.1:G inside `unshare -n` (`network=none`)     │   │
 │   └────────────────────────────────────────────────────────────────────┘   │
 └────────────────────────────────────────────────────────────────────────────┘
 ```
@@ -215,40 +224,41 @@ See [examples/agent_tree_search.rs](examples/agent_tree_search.rs) (`cargo run -
 - **DB-Enforced Secret-Free by Construction**:
   `.amp` stores only validated secret *names* (`secret_decls`), never values or host paths. SQLite triggers (`trg_policy_env_no_secret` / `trg_secret_decl_no_policy_env`) physically reject persisting any declared secret name into `policy_env`, and `StreamingScrubber` redacts runtime values (`[REDACTED:NAME]`) across arbitrary chunk boundaries before stdout/stderr or SQLite.
 - **Zero Precompiled Binary Blobs**:
-  All 4 minimal Linux guest syscall shims (`set_opaque`, `is_opaque`, `vsock_exec`, `winch_relay` for both `aarch64` and `x86_64`) and all EROFS images are emitted directly in auditable pure Rust inside the exact 8 `src/` modules.
+  All 5 minimal Linux guest syscall shims (`set_opaque`, `is_opaque`, `vsock_exec`, `winch_relay`, `port_fwd` for both `aarch64` and `x86_64`) and all EROFS images are emitted directly in auditable pure Rust inside the exact 8 `src/` modules.
 
 ---
 
 ## Measured Benchmarks & Verification Status
 
-### Hardware Benchmarks (v0.1 → v0.4)
+### Hardware Benchmarks (v0.1 → v0.5)
 
-Measured on **Apple M1 (macOS 14.6.1, `arm64`, `libkrun 1.15.1` + `libkrunfw 4.10.0` Linux `6.12.34`)** via `cargo bench --bench ampul_bench` (signed release binary: **7.2 MB**):
+Measured on **Apple M1 (macOS 14.6.1, `arm64`, `libkrun 1.15.1` + `libkrunfw 4.10.0` Linux `6.12.34`)** via `cargo bench --bench ampul_bench` (signed release binary: **7.4 MB**):
 
-| Metric | v0.1 | v0.4 (Measured) |
+| Metric | v0.1 | v0.5 (Measured) |
 | --- | --- | --- |
-| Offline `ampul diff` (50 snapshots, 200 files, 0 VM boots) | 0.084 ms | **0.116 ms** median (0.435 ms p99) |
-| Offline `ampul log` (50 snapshots, single recursive CTE) | 0.081 ms | **0.107 ms** median (0.283 ms p99) |
-| Offline `ampul fork` (zero-copy DAG branch, `synchronous=FULL`) | 0.235 ms | **0.209 ms** median (0.560 ms p99) |
-| Single-shot MicroVM boot + exec + harvest + ACID commit (`alpine:3.21`) | 155 ms warm | **149–166 ms** warm (bare `libkrunfw 4.10` `true` floor = 114–129 ms) |
-| **Warm session (`Sandbox::session()` via `virtio-vsock`, 20 mutating cmds + ACID commits)** | N/A | **4.87 ms** median (**9.19 ms** p99; 160 ms one-time VM boot) |
-| **Parallel 4-branch MicroVM fan-out (`run_parallel`, 4 simultaneous VMs -> 1 `.amp`)** | N/A | **342.6 ms** wall clock (**85.7 ms** effective/branch) |
-| **`Ampulfile` 7-step cached rebuild (`ampul build`)** | N/A | **8.4 ms** full cache hit (7/7), **306 ms** incremental `python:3.12-alpine` build |
-| **`O(dirty)` harvest after 32 MiB random file (16 B edit)** | ~32 MiB re-packed | **`out.tar` = 3,072 B (3.0 KiB)** (**10,923× smaller**, **6.01 ms** in warm session) |
-| **`prev.erofs` `/dev/vdb` cold boot (32 MiB / 80 MiB delta in 128 MiB RAM VM)** | ENOSPC (`tmpfs` cap) | **`Shmem = 0 KiB`**, **158–210 ms** cache-hit boot |
+| Offline `ampul diff` (50 snapshots, 200 files, 0 VM boots) | 0.084 ms | **0.137 ms** median (0.342 ms p99) |
+| Offline `ampul log` (50 snapshots, single recursive CTE) | 0.081 ms | **0.120 ms** median (0.311 ms p99) |
+| Offline `ampul fork` (zero-copy DAG branch, `synchronous=FULL`) | 0.235 ms | **0.249 ms** median (0.435 ms p99) |
+| Single-shot MicroVM boot + exec + harvest + ACID commit (`alpine:3.21`) | 155 ms warm | **138–181 ms** warm (bare `libkrunfw 4.10` `true` floor = 114–129 ms) |
+| **Warm session (`Sandbox::session()` via `virtio-vsock`, 20 mutating cmds + ACID commits)** | N/A | **5.63 ms** median (**6.78 ms** p99; 148 ms one-time VM boot) |
+| **Parallel 4-branch MicroVM fan-out (`run_parallel`, 4 simultaneous VMs -> 1 `.amp`)** | N/A | **261–343 ms** wall clock (**65–86 ms** effective/branch) |
+| **Airgapped `-p HOST:GUEST` over `virtio-vsock` (`network=none`, 5 concurrent HTTP)** | N/A | **5/5 HTTP 200** (8+ KiB responses), `1.1.1.1:80` blocked, instant port release on exit |
+| **`Ampulfile` 7-step cached rebuild (`ampul build`, live streaming)** | N/A | **8.4 ms** full cache hit (7/7), live byte-by-byte `RUN` streaming |
+| **`O(dirty)` harvest after 32 MiB random file (16 B edit)** | ~32 MiB re-packed | **`out.tar` = 3,072 B (3.0 KiB)** (**10,923× smaller**, **6.89 ms** in warm session) |
+| **`prev.erofs` `/dev/vdb` cold boot (32 MiB / 80 MiB delta in 128 MiB RAM VM)** | ENOSPC (`tmpfs` cap) | **`Shmem = 0 KiB`**, **138–194 ms** cache-hit boot |
 | **Parent `SIGKILL` (`kill -9`) orphan worker cleanup** | Orphan risk | **30.8 ms** automatic worker self-exit (zero orphans) |
-| **Real production images (`python:3.12-alpine` / `node:22-alpine`)** | Untested | **Python 3.12.16** (`Ampulfile` 76 KiB `.amp`, 2× parallel VMs) & **Node v22.24.0** (**212 ms** run) |
-| **Full 2-branch AI Agent Tree-Search + 3-way LCA merge (Python SDK / Rust)** | N/A | **504 ms** (Python via `ampul mcp`) / **502 ms** (embedded Rust) |
+| **Real production images (`python:3.12-alpine` / `node:22-alpine`)** | Untested | **Python 3.12.16** (76 KiB `.amp`, airgapped `-p` HTTP) & **Node v22.24.0** (**83 ms** warm step) |
+| **Full 2-branch AI Agent Tree-Search + 3-way LCA merge (Rust / Python SDK)** | N/A | **490 ms** (embedded Rust, 2 ms steps) / **562 ms** (Python via `ampul mcp`) |
 | **`ampul branch -d` + `ampul gc` after 5 MiB discarded branch** | N/A | **5.20 MiB → 76 KiB** (**98.5%** disk space physically reclaimed via `VACUUM`) |
-| Fresh `.amp` / after 50 snapshots + 200 files + 52 branches | 56 KiB / 408 KiB | **76 KiB** / **428 KiB** (4.3× zstd compression) |
-| In-VM `tmpfs` 64 MiB sequential write throughput | 2.6 GB/s | **2.4 GB/s** |
+| Fresh `.amp` / after 50 snapshots + 200 files + 52 branches | 56 KiB / 408 KiB | **76 KiB** / **424 KiB** (4.3× zstd compression) |
+| In-VM `tmpfs` 64 MiB sequential write throughput | 2.6 GB/s | **1.8–2.4 GB/s** |
 
 ### Platform Verification Honesty
 
 | Platform | Verified Scope |
 | --- | --- |
-| **macOS Apple Silicon (`arm64`, `Hypervisor.framework`)** | End-to-end verified on real hardware (Apple M1) with `alpine:3.21`, `python:3.12-alpine`, `node:22-alpine`, `debian:bookworm-slim` (usrmerge), and `busybox:1.37-musl`: **55/55 tests passing** (`AMPUL_REQUIRE_REAL_VM=1`), including parent `SIGKILL` watchdog, output cap stress across all 3 paths, 4-VM parallel WAL fan-out, `Ampulfile` build cache invalidation, `ampul doctor --smoke`, Python 3 & Node v24 SDK E2E, `examples/Ampulfile`, `scripts/demo.sh`, and `ampul_bench`. |
-| **Linux `x86_64` (OpenCloudOS 9, Kernel `6.6.119`, Rust `1.95.0`)** | Verified natively over SSH: `cargo clippy --all-targets -- -D warnings` (0 warnings), **28/28** lib + invariant + proptest suites passing, **live native execution of all 4 hand-assembled `x86_64` static ELF64 shims** (`set_opaque`, `is_opaque`, `vsock_exec`, `winch_relay`) on the real `x86_64` Linux 6.6 kernel, native `ampul build` / `export` / `doctor` / `mcp` (13 tools) passing. *(Note: `/dev/kvm` was not exposed on the tested cloud VM, so bare-metal Linux KVM boot timings await a `/dev/kvm`-enabled host.)* |
+| **macOS Apple Silicon (`arm64`, `Hypervisor.framework`)** | End-to-end verified on real hardware (Apple M1) with `alpine:3.21`, `python:3.12-alpine`, `node:22-alpine`, `debian:bookworm-slim` (usrmerge), and `busybox:1.37-musl`: **58/58 tests passing** (`AMPUL_REQUIRE_REAL_VM=1`), including airgapped `-p` concurrent HTTP + warm-session background server, live-streaming `ampul build`, parent `SIGKILL` watchdog, output cap stress across all 3 paths, 4-VM parallel WAL fan-out, `ampul doctor --smoke`, Python 3 & Node v24 SDK E2E, `scripts/demo.sh`, and `ampul_bench`. |
+| **Linux `x86_64` (OpenCloudOS 9, Kernel `6.6.119`, Rust `1.95.0`)** | Verified natively over SSH: `cargo clippy --all-targets -- -D warnings` (0 warnings), **29/29** lib + invariant + proptest suites passing, **live native execution of all 5 hand-assembled `x86_64` static ELF64 shims** (`set_opaque`, `is_opaque`, `vsock_exec`, `winch_relay`, and full multi-KiB concurrent loopback `port_fwd`) on the real `x86_64` Linux 6.6 kernel. *(Note: `/dev/kvm` was not exposed on the tested cloud VM, so bare-metal Linux KVM boot timings await a `/dev/kvm`-enabled host.)* |
 
 ---
 
@@ -263,13 +273,21 @@ Measured on **Apple M1 (macOS 14.6.1, `arm64`, `libkrun 1.15.1` + `libkrunfw 4.1
 
 ## Installation & Setup
 
-### Option 1: One-Line Installer (macOS Apple Silicon & Linux)
+### Option 1: Homebrew (Apple Silicon macOS & Linux)
+
+```bash
+brew tap slp/krun               # macOS: provides libkrun + libkrunfw
+brew install kilnlab/tap/ampul  # installs ampul & signs macOS hypervisor entitlement
+ampul doctor --smoke
+```
+
+### Option 2: One-Line Installer (macOS Apple Silicon & Linux)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/kilnlab/ampul/main/scripts/install.sh | sh
 ```
 
-### Option 2: Build from Source
+### Option 3: Build from Source
 
 ```bash
 git clone https://github.com/kilnlab/ampul
@@ -285,8 +303,6 @@ ampul doctor --smoke
 ./scripts/demo.sh
 ```
 
-A Homebrew formula is also provided in [packaging/homebrew/ampul.rb](packaging/homebrew/ampul.rb).
-
 ---
 
 ## CLI Reference
@@ -295,15 +311,15 @@ Every command supports the global `--json` flag for structured machine-readable 
 
 | Command | Description |
 | --- | --- |
-| `ampul build <out.amp> [-f Ampulfile]` | Build a `.amp` from a declarative `Ampulfile` with BLAKE3 content-addressed layer caching (`--context`, `--no-cache`, `--secret`, `--keep-failed`) |
+| `ampul build <out.amp> [-f Ampulfile]` | Build a `.amp` from a declarative `Ampulfile` with live streaming progress & BLAKE3 layer caching (`--context`, `--no-cache`, `--secret`, `--keep-failed`) |
 | `ampul init <file.amp> --image <ref>` | Create a `.amp` sandbox pinned to an immutable OCI digest (`--from-tar` supported; inherits OCI `WorkingDir` & `Env`) |
 | `ampul pull <image>` | Pull an OCI image (with TTY progress, proxy support & `~/.docker/config.json` auth) into the EROFS cache |
 | `ampul put <file.amp> <host> <guest>` | Copy host file or directory into `.amp` offline (host path never stored) |
-| `ampul run <file.amp> -- <cmd...>` | Boot MicroVM, stream output live (scrubbed & bounded), commit `O(dirty)` ACID snapshot (`--no-stream`, `--branch`, `--secret`, `--env`, `--timeout`, `--network`) |
-| `ampul batch <file.amp> [-c <cmd>...]` | Run multiple commands in ONE warm `virtio-vsock` MicroVM session (~4.9 ms/cmd, zero daemon, auto-commits each step) |
+| `ampul run <file.amp> [-p H:G] -- <cmd...>` | Boot MicroVM, stream output live (scrubbed & bounded), commit `O(dirty)` ACID snapshot (`-p/--publish` airgapped vsock port forward, `--no-stream`, `--branch`, `--secret`, `--env`, `--timeout`, `--network`) |
+| `ampul batch <file.amp> [-p H:G] [-c <cmd>...]` | Run multiple commands in ONE warm `virtio-vsock` MicroVM session (~5 ms/cmd, zero daemon, auto-commits each step) |
 | `ampul eval <file.amp> -b br=cmd ...` | Fork & run multiple branches simultaneously across parallel hardware MicroVMs (`--from`, `--timeout`, `--network`) |
-| `ampul shell <file.amp>` | Enter an interactive Linux terminal (raw TTY, Ctrl-C, colors, live `SIGWINCH`); auto-commits changes on exit |
-| `ampul mcp <file.amp>` | Run a stdio JSON-RPC 2.0 MCP server (13 tools) backed by a lazy RAII warm MicroVM (`--image`, `--branch`, `--network`, `--secret`) |
+| `ampul shell <file.amp> [-p H:G]` | Enter an interactive Linux terminal (raw TTY, Ctrl-C, colors, live `SIGWINCH`, optional `-p` port forward); auto-commits changes on exit |
+| `ampul mcp <file.amp> [-p H:G]` | Run a stdio JSON-RPC 2.0 MCP server (13 tools) backed by a lazy RAII warm MicroVM (`--image`, `--branch`, `--network`, `-p/--publish`, `--secret`) |
 | `ampul doctor [--smoke]` | Diagnose host OS/arch, `libkrun`/`libkrunfw`, hypervisor readiness, cache usage, and optional live MicroVM self-test |
 | `ampul images` / `ampul cache [--prune]` | List cached OCI base images or inspect/prune `~/.ampul` derived `trees/` & `build-cache/` (`--all` includes `images/`) |
 | `ampul log <file.amp>` | Walk snapshot timeline (offline, `0.11 ms`) |
@@ -333,6 +349,7 @@ AMPUL_REQUIRE_REAL_VM=1 cargo test --all-targets -- --nocapture
 python3 examples/agent_tree_search.py
 ```
 
-## License
+## Security & License
 
-Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+- Security architecture, threat model, and vulnerability reporting: [SECURITY.md](SECURITY.md).
+- Dual-licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.

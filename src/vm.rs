@@ -2,13 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Cursor, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::raw::{c_char, c_int, c_void};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,12 @@ HAS_RESOLV=0
 if [ -f /mnt/resolv.conf ]; then
   cp /mnt/resolv.conf /run/s/resolv.conf
   HAS_RESOLV=1
+fi
+HAS_PF=0
+if [ -x /mnt/port_fwd ]; then
+  cp /mnt/port_fwd /run/s/pf
+  chmod +x /run/s/pf
+  HAS_PF=1
 fi
 
 LOWERS=/run/base
@@ -77,11 +84,17 @@ fi
 
 set +e
 if [ "${AMPUL_NET_ISOLATE:-0}" = "1" ] && command -v unshare >/dev/null 2>&1; then
-  unshare -n /bin/sh -c 'ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true; exec chroot /run/merged /bin/sh -c "$1"' -- "$W" >/run/s/out 2>/run/s/err
+  unshare -n /bin/sh -c 'ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true; PF_PID=""; if [ -x /run/s/pf ]; then /run/s/pf </dev/null >/dev/null 2>&1 & PF_PID=$!; fi; chroot /run/merged /bin/sh -c "$1"; RC=$?; [ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null || true; exit "$RC"' -- "$W" >/run/s/out 2>/run/s/err
   RC=$?
 else
+  PF_PID=""
+  if [ "$HAS_PF" = "1" ]; then
+    /run/s/pf </dev/null >/dev/null 2>&1 &
+    PF_PID=$!
+  fi
   chroot /run/merged /bin/sh -c "$W" >/run/s/out 2>/run/s/err
   RC=$?
+  [ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null || true
 fi
 set -e
 unset W
@@ -137,6 +150,8 @@ const VSOCK_SESSION_PORT: u32 = 5200;
 const VSOCK_STDOUT_PORT: u32 = 5201;
 const VSOCK_STDERR_PORT: u32 = 5202;
 const VSOCK_WINCH_PORT: u32 = 5203;
+const VSOCK_PORTFWD_CTL_PORT: u32 = 5300;
+const VSOCK_PORTFWD_DATA_PORT: u32 = 5301;
 
 const GUEST_SHELL_SH: &str = r#"#!/bin/sh
 set -eu
@@ -156,6 +171,12 @@ if [ -x /mnt/winch_relay ]; then
   cp /mnt/winch_relay /run/s/wr
   chmod +x /run/s/wr
   HAS_WINCH=1
+fi
+HAS_PF=0
+if [ -x /mnt/port_fwd ]; then
+  cp /mnt/port_fwd /run/s/pf
+  chmod +x /run/s/pf
+  HAS_PF=1
 fi
 
 LOWERS=/run/base
@@ -205,11 +226,17 @@ fi
 
 set +e
 if [ "${AMPUL_NET_ISOLATE:-0}" = "1" ] && command -v unshare >/dev/null 2>&1; then
-  unshare -n /bin/sh -c 'ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true; exec chroot /run/merged /bin/sh -c "$1"' -- "$W"
+  unshare -n /bin/sh -c 'ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true; PF_PID=""; if [ -x /run/s/pf ]; then /run/s/pf </dev/null >/dev/null 2>&1 & PF_PID=$!; fi; chroot /run/merged /bin/sh -c "$1"; RC=$?; [ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null || true; exit "$RC"' -- "$W"
   RC=$?
 else
+  PF_PID=""
+  if [ "$HAS_PF" = "1" ]; then
+    /run/s/pf </dev/null >/dev/null 2>&1 &
+    PF_PID=$!
+  fi
   chroot /run/merged /bin/sh -c "$W"
   RC=$?
+  [ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null || true
 fi
 set -e
 unset W
@@ -276,6 +303,12 @@ if [ -f /mnt/resolv.conf ]; then
   cp /mnt/resolv.conf /run/s/resolv.conf
   HAS_RESOLV=1
 fi
+HAS_PF=0
+if [ -x /mnt/port_fwd ]; then
+  cp /mnt/port_fwd /run/s/pf
+  chmod +x /run/s/pf
+  HAS_PF=1
+fi
 
 LOWERS=/run/base
 if [ -b /dev/vdb ]; then
@@ -318,11 +351,17 @@ fi
 
 set +e
 if [ "${AMPUL_NET_ISOLATE:-0}" = "1" ] && command -v unshare >/dev/null 2>&1; then
-  unshare -n /bin/sh -c 'ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true; exec chroot /run/merged /bin/sh -c "$1"' -- "$W" >&3 2>&4 3>&- 4>&-
+  unshare -n /bin/sh -c 'ip link set lo up 2>/dev/null || ifconfig lo up 2>/dev/null || true; PF_PID=""; if [ -x /run/s/pf ]; then /run/s/pf </dev/null >/dev/null 2>&1 & PF_PID=$!; fi; chroot /run/merged /bin/sh -c "$1"; RC=$?; [ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null || true; exit "$RC"' -- "$W" >&3 2>&4 3>&- 4>&-
   RC=$?
 else
+  PF_PID=""
+  if [ "$HAS_PF" = "1" ]; then
+    /run/s/pf </dev/null >/dev/null 2>&1 3>&- 4>&- &
+    PF_PID=$!
+  fi
   chroot /run/merged /bin/sh -c "$W" >&3 2>&4 3>&- 4>&-
   RC=$?
+  [ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null || true
 fi
 set -e
 unset W
@@ -394,6 +433,12 @@ if [ -f /mnt/resolv.conf ]; then
   cp /mnt/resolv.conf /run/s/resolv.conf
   HAS_RESOLV=1
 fi
+HAS_PF=0
+if [ -x /mnt/port_fwd ]; then
+  cp /mnt/port_fwd /run/s/pf
+  chmod +x /run/s/pf
+  HAS_PF=1
+fi
 
 LOWERS=/run/base
 if [ -b /dev/vdb ]; then
@@ -414,17 +459,35 @@ fi
 
 umount /mnt
 
-MOUNTS=""
+SUBMOUNTS=""
+bind_submounts() {
+  SUBMOUNTS=""
+  [ -d /run/merged/proc ] && mount --bind /proc /run/merged/proc && SUBMOUNTS="/run/merged/proc $SUBMOUNTS"
+  [ -d /run/merged/sys ] && mount --bind /sys /run/merged/sys && SUBMOUNTS="/run/merged/sys $SUBMOUNTS"
+  [ -d /run/merged/dev ] && mount --bind /dev /run/merged/dev && SUBMOUNTS="/run/merged/dev $SUBMOUNTS"
+  [ -d /run/merged/dev/shm ] && mount -t tmpfs tmpfs /run/merged/dev/shm && SUBMOUNTS="/run/merged/dev/shm $SUBMOUNTS"
+}
 mount_merged() {
   mount -t overlay overlay -o "lowerdir=$LOWERS,upperdir=/run/delta,workdir=/run/work" /run/merged
-  MOUNTS="/run/merged"
-  [ -d /run/merged/proc ] && mount --bind /proc /run/merged/proc && MOUNTS="/run/merged/proc $MOUNTS"
-  [ -d /run/merged/sys ] && mount --bind /sys /run/merged/sys && MOUNTS="/run/merged/sys $MOUNTS"
-  [ -d /run/merged/dev ] && mount --bind /dev /run/merged/dev && MOUNTS="/run/merged/dev $MOUNTS"
-  [ -d /run/merged/dev/shm ] && mount -t tmpfs tmpfs /run/merged/dev/shm && MOUNTS="/run/merged/dev/shm $MOUNTS"
+  bind_submounts
+}
+unmount_merged_if_idle() {
+  for m in $SUBMOUNTS; do
+    umount "$m" 2>/dev/null || true
+  done
+  if umount /run/merged 2>/dev/null; then
+    return 0
+  fi
+  bind_submounts
+  return 1
 }
 
 mount_merged
+PF_PID=""
+if [ "$HAS_PF" = "1" ]; then
+  /run/s/pf </dev/null >/dev/null 2>&1 3>&- &
+  PF_PID=$!
+fi
 printf 'READY\n' >&3
 
 STEP=0
@@ -471,10 +534,11 @@ while IFS=' ' read -r CMD LEN <&3; do
   : > /run/s/op
   : > /run/s/be
   : > /run/s/d.tar
-  DIRTY=0
+  ROTATED=0
   if [ -n "$(ls -A /run/delta)" ]; then
-    DIRTY=1
-    umount $MOUNTS 2>/dev/null || true
+    if unmount_merged_if_idle; then
+      ROTATED=1
+    fi
     (
       cd /run/delta
       find . \( -type d -o -type c \) | while IFS= read -r p; do
@@ -501,7 +565,7 @@ while IFS=' ' read -r CMD LEN <&3; do
   printf 'RESP %s %s %s %s %s %s\n' "$RC" "$1" "$2" "$3" "$4" "$5" >&3
   cat /run/s/out /run/s/err /run/s/d.tar /run/s/op /run/s/be >&3
 
-  if [ "$DIRTY" = "1" ]; then
+  if [ "$ROTATED" = "1" ]; then
     STEP=$((STEP + 1))
     mv /run/delta "/run/L/$STEP"
     mkdir /run/delta
@@ -511,9 +575,56 @@ while IFS=' ' read -r CMD LEN <&3; do
   fi
 done
 
-umount $MOUNTS 2>/dev/null || true
+[ -n "$PF_PID" ] && kill "$PF_PID" 2>/dev/null || true
+for m in $SUBMOUNTS /run/merged; do
+  umount "$m" 2>/dev/null || true
+done
 exit 0
 "#;
+
+/// Host-to-guest local TCP port forward (`127.0.0.1:<host_port>` -> guest `127.0.0.1:<guest_port>`)
+/// tunneled over `virtio-vsock` (`AF_VSOCK`), so it works even with `network=none` (airgapped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PortForward {
+    pub host_port: u16,
+    pub guest_port: u16,
+}
+
+impl PortForward {
+    /// Parse `HOST_PORT:GUEST_PORT` or `PORT` (maps `PORT:PORT`). Rejects port 0.
+    pub fn parse(spec: &str) -> Result<Self> {
+        let trimmed = spec.trim();
+        let (h_str, g_str) = match trimmed.split_once(':') {
+            Some((h, g)) => (h.trim(), g.trim()),
+            None => (trimmed, trimmed),
+        };
+        let host_port: u16 = h_str.parse().map_err(|_| {
+            Error::InvalidPolicy(format!(
+                "invalid port forward '{spec}': expected HOST:GUEST or PORT"
+            ))
+        })?;
+        let guest_port: u16 = g_str.parse().map_err(|_| {
+            Error::InvalidPolicy(format!(
+                "invalid port forward '{spec}': expected HOST:GUEST or PORT"
+            ))
+        })?;
+        if host_port == 0 || guest_port == 0 {
+            return Err(Error::InvalidPolicy(format!(
+                "invalid port forward '{spec}': ports must be in 1..=65535"
+            )));
+        }
+        Ok(Self {
+            host_port,
+            guest_port,
+        })
+    }
+}
+
+impl std::fmt::Display for PortForward {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.host_port, self.guest_port)
+    }
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct SessionOptions {
@@ -521,6 +632,7 @@ pub struct SessionOptions {
     pub workdir: Option<String>,
     pub network_override: Option<NetworkPolicy>,
     pub boot_timeout_ms: Option<u64>,
+    pub ports: Vec<PortForward>,
 }
 
 #[derive(Clone, Debug)]
@@ -543,6 +655,7 @@ pub struct VmSession {
     alive: bool,
     boot_ms: u64,
     max_output_bytes: usize,
+    _port_fwd: Option<PortForwardServer>,
     _pdeath_write_fd: OwnedRawFd,
     _staging_guard: TempDirGuard,
 }
@@ -553,6 +666,7 @@ impl VmSession {
         parent_tree: &DeltaTree,
         policy: &Policy,
         network: NetworkPolicy,
+        ports: &[PortForward],
         boot_timeout: Duration,
         read_file: F,
     ) -> Result<Self>
@@ -590,6 +704,13 @@ impl VmSession {
         let listener = UnixListener::bind(&ctl_sock)?;
         listener.set_nonblocking(true)?;
 
+        let mut vsock_ports = vec![VsockPortSpec {
+            port: VSOCK_SESSION_PORT,
+            socket_path: ctl_sock,
+            listen: false,
+        }];
+        let port_fwd = PortForwardServer::start(&staging, &io_dir, arch, ports, &mut vsock_ports)?;
+
         let spec = WorkerSpec {
             vcpus: policy.vcpus,
             ram_mib: policy.ram_mib,
@@ -597,11 +718,7 @@ impl VmSession {
             prev_erofs,
             io_dir,
             network_none: network == NetworkPolicy::None,
-            vsock_ports: vec![VsockPortSpec {
-                port: VSOCK_SESSION_PORT,
-                socket_path: ctl_sock,
-                listen: false,
-            }],
+            vsock_ports,
             guest_cmd: Some(
                 "mount -t tmpfs -o mode=0755 tmpfs /run && mount -t virtiofs ampul_io /mnt && cp /mnt/session.sh /run/s.sh && cp /mnt/vsock_exec /run/vx && cp /mnt/is_opaque /run/io && exec /run/vx"
                     .to_string(),
@@ -651,6 +768,7 @@ impl VmSession {
             alive: true,
             boot_ms,
             max_output_bytes: policy.max_output_bytes.min(usize::MAX as u64) as usize,
+            _port_fwd: port_fwd,
             _pdeath_write_fd: pdeath_wfd,
             _staging_guard: guard,
         })
@@ -940,6 +1058,196 @@ pub struct RunOptions {
     pub branch: Option<String>,
     pub note: String,
     pub network_override: Option<NetworkPolicy>,
+    pub ports: Vec<PortForward>,
+}
+
+struct SharedPortTunnel {
+    ctl: Option<UnixStream>,
+    ctl_listener: UnixListener,
+    data_listener: UnixListener,
+}
+
+impl SharedPortTunnel {
+    fn ensure_ctl(&mut self, shutdown: &AtomicBool, timeout: Duration) -> Option<&mut UnixStream> {
+        if self.ctl.is_none() {
+            let s = accept_unix_until(&self.ctl_listener, shutdown, timeout)?;
+            let _ = s.set_nonblocking(false);
+            let _ = s.set_write_timeout(Some(Duration::from_secs(2)));
+            self.ctl = Some(s);
+        }
+        self.ctl.as_mut()
+    }
+
+    fn dial_guest(&mut self, guest_port: u16, shutdown: &AtomicBool) -> Option<UnixStream> {
+        let ctl = self.ensure_ctl(shutdown, Duration::from_secs(10))?;
+        if ctl.write_all(&guest_port.to_be_bytes()).is_err() || ctl.flush().is_err() {
+            self.ctl = None;
+            return None;
+        }
+        let data = accept_unix_until(&self.data_listener, shutdown, Duration::from_secs(3))?;
+        let _ = data.set_nonblocking(false);
+        Some(data)
+    }
+}
+
+/// Host-side RAII reverse-connect tunnel for `-p HOST:GUEST` over `virtio-vsock` (`listen=false`).
+/// Guarantees host TCP listeners are bound before VM boot and released immediately on `Drop`.
+struct PortForwardServer {
+    shutdown: Arc<AtomicBool>,
+    shared: Arc<Mutex<SharedPortTunnel>>,
+    accept_threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl PortForwardServer {
+    fn start(
+        staging: &Path,
+        io_dir: &Path,
+        arch: Arch,
+        ports: &[PortForward],
+        vsock_ports: &mut Vec<VsockPortSpec>,
+    ) -> Result<Option<Self>> {
+        if ports.is_empty() {
+            return Ok(None);
+        }
+
+        // Bind all host TCP ports upfront so conflicts fail fast before booting a MicroVM.
+        let mut listeners: Vec<(TcpListener, u16)> = Vec::with_capacity(ports.len());
+        for pf in ports {
+            let tcp = TcpListener::bind(("127.0.0.1", pf.host_port)).map_err(|e| {
+                Error::Vm(format!(
+                    "port forward 127.0.0.1:{} -> guest:{}: {e}",
+                    pf.host_port, pf.guest_port
+                ))
+            })?;
+            tcp.set_nonblocking(true)?;
+            listeners.push((tcp, pf.guest_port));
+        }
+
+        let ctl_sock = staging.join("pfc.sock");
+        let data_sock = staging.join("pfd.sock");
+        let ctl_listener = UnixListener::bind(&ctl_sock)?;
+        let data_listener = UnixListener::bind(&data_sock)?;
+        ctl_listener.set_nonblocking(true)?;
+        data_listener.set_nonblocking(true)?;
+
+        write_guest_elf(
+            &io_dir.join("port_fwd"),
+            &emit_port_fwd_elf(arch, VSOCK_PORTFWD_CTL_PORT, VSOCK_PORTFWD_DATA_PORT),
+        )?;
+
+        vsock_ports.push(VsockPortSpec {
+            port: VSOCK_PORTFWD_CTL_PORT,
+            socket_path: ctl_sock,
+            listen: false,
+        });
+        vsock_ports.push(VsockPortSpec {
+            port: VSOCK_PORTFWD_DATA_PORT,
+            socket_path: data_sock,
+            listen: false,
+        });
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(Mutex::new(SharedPortTunnel {
+            ctl: None,
+            ctl_listener,
+            data_listener,
+        }));
+
+        let mut accept_threads = Vec::with_capacity(listeners.len());
+        for (tcp_listener, guest_port) in listeners {
+            let stop = Arc::clone(&shutdown);
+            let tunnel = Arc::clone(&shared);
+            let h = std::thread::Builder::new()
+                .name(format!("ampul-pf-{guest_port}"))
+                .spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        match tcp_listener.accept() {
+                            Ok((tcp_stream, _)) => {
+                                let _ = tcp_stream.set_nonblocking(false);
+                                let _ = tcp_stream.set_nodelay(true);
+                                let data_stream = {
+                                    let mut guard =
+                                        tunnel.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard.dial_guest(guest_port, &stop)
+                                };
+                                if let Some(vsock_stream) = data_stream {
+                                    spawn_port_forward_bridge(tcp_stream, vsock_stream);
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                })?;
+            accept_threads.push(h);
+        }
+
+        Ok(Some(Self {
+            shutdown,
+            shared,
+            accept_threads,
+        }))
+    }
+}
+
+impl Drop for PortForwardServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.shared.lock() {
+            if let Some(ctl) = guard.ctl.take() {
+                let _ = ctl.shutdown(Shutdown::Both);
+            }
+        }
+        for h in self.accept_threads.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+fn accept_unix_until(
+    listener: &UnixListener,
+    shutdown: &AtomicBool,
+    timeout: Duration,
+) -> Option<UnixStream> {
+    let start = Instant::now();
+    while !shutdown.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((s, _)) => return Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if start.elapsed() >= timeout {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn spawn_port_forward_bridge(tcp_in: TcpStream, vsock_in: UnixStream) {
+    let Ok(mut tcp_out) = tcp_in.try_clone() else {
+        return;
+    };
+    let Ok(mut vsock_out) = vsock_in.try_clone() else {
+        return;
+    };
+    let mut tcp_r = tcp_in;
+    let mut vsock_r = vsock_in;
+    let _ = std::thread::Builder::new()
+        .name("ampul-pf-tx".into())
+        .spawn(move || {
+            let _ = std::io::copy(&mut tcp_r, &mut vsock_out);
+            let _ = vsock_out.shutdown(Shutdown::Write);
+        });
+    let _ = std::thread::Builder::new()
+        .name("ampul-pf-rx".into())
+        .spawn(move || {
+            let _ = std::io::copy(&mut vsock_r, &mut tcp_out);
+            let _ = tcp_out.shutdown(Shutdown::Write);
+        });
 }
 
 #[derive(Clone, Debug)]
@@ -1125,6 +1433,9 @@ where
     if network == NetworkPolicy::Host {
         fs::write(io_dir.join("resolv.conf"), guest_resolv_conf())?;
     }
+    let mut vsock_ports = Vec::new();
+    let port_fwd =
+        PortForwardServer::start(&staging, &io_dir, arch, &opts.ports, &mut vsock_ports)?;
     let spec = WorkerSpec {
         vcpus: policy.vcpus,
         ram_mib: policy.ram_mib,
@@ -1132,7 +1443,7 @@ where
         prev_erofs,
         io_dir: io_dir.clone(),
         network_none: network == NetworkPolicy::None,
-        vsock_ports: Vec::new(),
+        vsock_ports,
         guest_cmd: None,
         extra_env: Vec::new(),
     };
@@ -1149,6 +1460,7 @@ where
     } else {
         child.wait()?
     };
+    drop(port_fwd);
     let duration_ms = started.elapsed().as_millis() as u64;
 
     let mut worker_stdout = Vec::new();
@@ -1284,6 +1596,21 @@ where
     out_listener.set_nonblocking(true)?;
     err_listener.set_nonblocking(true)?;
 
+    let mut vsock_ports = vec![
+        VsockPortSpec {
+            port: VSOCK_STDOUT_PORT,
+            socket_path: out_sock,
+            listen: false,
+        },
+        VsockPortSpec {
+            port: VSOCK_STDERR_PORT,
+            socket_path: err_sock,
+            listen: false,
+        },
+    ];
+    let port_fwd =
+        PortForwardServer::start(&staging, &io_dir, arch, &opts.ports, &mut vsock_ports)?;
+
     let spec = WorkerSpec {
         vcpus: policy.vcpus,
         ram_mib: policy.ram_mib,
@@ -1291,18 +1618,7 @@ where
         prev_erofs,
         io_dir: io_dir.clone(),
         network_none: network == NetworkPolicy::None,
-        vsock_ports: vec![
-            VsockPortSpec {
-                port: VSOCK_STDOUT_PORT,
-                socket_path: out_sock,
-                listen: false,
-            },
-            VsockPortSpec {
-                port: VSOCK_STDERR_PORT,
-                socket_path: err_sock,
-                listen: false,
-            },
-        ],
+        vsock_ports,
         guest_cmd: Some(
             "mount -t tmpfs -o mode=0755 tmpfs /run && mount -t virtiofs ampul_io /mnt && cp /mnt/guest_run.sh /run/r.sh && cp /mnt/vsock_exec /run/vx && exec /run/vx"
                 .to_string(),
@@ -1341,6 +1657,7 @@ where
         let cap_err = t_err.join().unwrap_or_default();
         (res, cap_out, cap_err)
     });
+    drop(port_fwd);
 
     let status = wait_res?;
     let duration_ms = started.elapsed().as_millis() as u64;
@@ -1536,6 +1853,8 @@ where
     if let Ok(ct) = std::env::var("COLORTERM") {
         extra_env.push(format!("COLORTERM={ct}"));
     }
+    let port_fwd =
+        PortForwardServer::start(&staging, &io_dir, arch, &opts.ports, &mut vsock_ports)?;
 
     let spec = WorkerSpec {
         vcpus: policy.vcpus,
@@ -1586,6 +1905,7 @@ where
             wait_res
         })?
     };
+    drop(port_fwd);
 
     let duration_ms = started.elapsed().as_millis() as u64;
     let exit_code_path = io_dir.join("exit_code");
@@ -2801,7 +3121,7 @@ fn build_static_elf64(machine: u16, code: &[u8], data: &[u8]) -> Vec<u8> {
     ph[16..24].copy_from_slice(&ELF_VADDR.to_le_bytes()); // p_vaddr
     ph[24..32].copy_from_slice(&ELF_VADDR.to_le_bytes()); // p_paddr
     ph[32..40].copy_from_slice(&(total_size as u64).to_le_bytes()); // p_filesz
-    ph[40..48].copy_from_slice(&((total_size + 4096) as u64).to_le_bytes()); // p_memsz
+    ph[40..48].copy_from_slice(&((total_size + 8192) as u64).to_le_bytes()); // p_memsz
     ph[48..56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
 
     out[ELF_CODE_OFF..ELF_CODE_OFF + code.len()].copy_from_slice(code);
@@ -2857,6 +3177,9 @@ fn a64_lsl3(rd: u32, rn: u32) -> u32 {
 fn a64_add_reg(rd: u32, rn: u32, rm: u32) -> u32 {
     0x8B00_0000 | (rm << 16) | (rn << 5) | rd
 }
+fn a64_sub_reg(rd: u32, rn: u32, rm: u32) -> u32 {
+    0xCB00_0000 | (rm << 16) | (rn << 5) | rd
+}
 fn a64_cmp_imm(rn: u32, imm12: u32) -> u32 {
     0xF100_001F | (imm12 << 10) | (rn << 5)
 }
@@ -2868,6 +3191,18 @@ fn a64_beq(insn_off: i32) -> u32 {
 }
 fn a64_bne(insn_off: i32) -> u32 {
     0x5400_0001 | (((insn_off as u32) & 0x7_FFFF) << 5)
+}
+fn a64_bge(insn_off: i32) -> u32 {
+    0x5400_000A | (((insn_off as u32) & 0x7_FFFF) << 5)
+}
+fn a64_ble(insn_off: i32) -> u32 {
+    0x5400_000D | (((insn_off as u32) & 0x7_FFFF) << 5)
+}
+fn a64_cbz(rt: u32, insn_off: i32) -> u32 {
+    0xB400_0000 | (((insn_off as u32) & 0x7_FFFF) << 5) | rt
+}
+fn a64_cbnz(rt: u32, insn_off: i32) -> u32 {
+    0xB500_0000 | (((insn_off as u32) & 0x7_FFFF) << 5) | rt
 }
 fn a64_tbnz63(rt: u32, insn_off: i32) -> u32 {
     0xB7F8_0000 | (((insn_off as u32) & 0x3FFF) << 5) | rt
@@ -3289,9 +3624,440 @@ pub(crate) fn emit_winch_relay_elf(arch: Arch, port: u32) -> Vec<u8> {
     }
 }
 
+/// Emit static ELF that tunnels host-initiated TCP connections over `AF_VSOCK` (`ctl_port` +
+/// `data_port`, both `listen=false`) to guest loopback `127.0.0.1:<guest_port>` even under
+/// `network=none` (`unshare -n`). Supports concurrent full-duplex streams with clean half-close
+/// and auto-reaped children (`SIGCHLD`/`SIGPIPE` ignored).
+pub(crate) fn emit_port_fwd_elf(arch: Arch, ctl_port: u32, data_port: u32) -> Vec<u8> {
+    emit_port_fwd_elf_with_addrs(
+        arch,
+        40, // AF_VSOCK
+        sockaddr_vm_bytes(ctl_port),
+        sockaddr_vm_bytes(data_port),
+    )
+}
+
+fn emit_port_fwd_elf_with_addrs(
+    arch: Arch,
+    ctl_domain: u16,
+    sa_ctl: [u8; 16],
+    sa_data: [u8; 16],
+) -> Vec<u8> {
+    // Data layout (80 bytes initialized + 4096-byte zeroed BSS copy buffer at +80):
+    // +0..16:  sa_ctl  (sockaddr_vm or sockaddr_in in native tests)
+    // +16..32: sa_data (sockaddr_vm or sockaddr_in in native tests)
+    // +32..48: sa_inet (AF_INET=2, sin_port at +34..+36 populated from ctl_fd, 127.0.0.1)
+    // +48..80: kernel_sigaction { sa_handler=SIG_IGN(1), sa_flags=SA_NOCLDWAIT(2), restorer=0, mask=0 }
+    let mut data = vec![0u8; 80];
+    data[0..16].copy_from_slice(&sa_ctl);
+    data[16..32].copy_from_slice(&sa_data);
+    data[32..34].copy_from_slice(&2u16.to_le_bytes()); // AF_INET
+    data[36..40].copy_from_slice(&[127, 0, 0, 1]); // 127.0.0.1
+    data[48..56].copy_from_slice(&1u64.to_le_bytes()); // SIG_IGN
+    data[56..64].copy_from_slice(&2u64.to_le_bytes()); // SA_NOCLDWAIT
+
+    match arch {
+        Arch::Aarch64 => {
+            let mut code: Vec<u32> = Vec::with_capacity(128);
+            let mut exit_tbnz: Vec<(usize, u32)> = Vec::new();
+            let mut exit_bne: Vec<usize> = Vec::new();
+            let mut exit_ble: Vec<usize> = Vec::new();
+
+            // 0: x24 = &data[0] (patched at end once total code length is known)
+            code.push(0);
+
+            // rt_sigaction(SIGCHLD=17, &sigact_ign, NULL, 8)
+            code.push(a64_movz(0, 17));
+            code.push(a64_add_imm(1, 24, 48));
+            code.push(a64_movz(2, 0));
+            code.push(a64_movz(3, 8));
+            code.push(a64_movz(8, 134));
+            code.push(a64_svc());
+
+            // rt_sigaction(SIGPIPE=13, &sigact_ign, NULL, 8)
+            code.push(a64_movz(0, 13));
+            code.push(a64_add_imm(1, 24, 48));
+            code.push(a64_movz(2, 0));
+            code.push(a64_movz(3, 8));
+            code.push(a64_movz(8, 134));
+            code.push(a64_svc());
+
+            // ctl_fd = socket(ctl_domain, SOCK_STREAM, 0)
+            code.push(a64_movz(0, ctl_domain));
+            code.push(a64_movz(1, 1));
+            code.push(a64_movz(2, 0));
+            code.push(a64_movz(8, 198));
+            code.push(a64_svc());
+            exit_tbnz.push((code.len(), 0));
+            code.push(0);
+            code.push(a64_mov(19, 0)); // x19 = ctl_fd
+
+            // connect(ctl_fd, &sa_ctl, 16)
+            code.push(a64_mov(0, 19));
+            code.push(a64_mov(1, 24));
+            code.push(a64_movz(2, 16));
+            code.push(a64_movz(8, 203));
+            code.push(a64_svc());
+            exit_tbnz.push((code.len(), 0));
+            code.push(0);
+
+            // main_loop: read 2-byte big-endian guest port directly into sa_inet.sin_port (+34, +35)
+            let main_loop = code.len() as i32;
+            code.push(a64_mov(0, 19));
+            code.push(a64_add_imm(1, 24, 34));
+            code.push(a64_movz(2, 1));
+            code.push(a64_movz(8, 63)); // SYS_read
+            code.push(a64_svc());
+            code.push(a64_cmp_imm(0, 1));
+            exit_bne.push(code.len());
+            code.push(0);
+
+            code.push(a64_mov(0, 19));
+            code.push(a64_add_imm(1, 24, 35));
+            code.push(a64_movz(2, 1));
+            code.push(a64_movz(8, 63)); // SYS_read
+            code.push(a64_svc());
+            code.push(a64_cmp_imm(0, 1));
+            exit_bne.push(code.len());
+            code.push(0);
+
+            // clone(SIGCHLD, 0, 0, 0, 0) -> parent loops back to accept next connection
+            code.push(a64_movz(0, 17));
+            code.push(a64_movz(1, 0));
+            code.push(a64_movz(2, 0));
+            code.push(a64_movz(3, 0));
+            code.push(a64_movz(4, 0));
+            code.push(a64_movz(8, 220)); // SYS_clone
+            code.push(a64_svc());
+            let cbnz_idx = code.len() as i32;
+            code.push(a64_cbnz(0, main_loop - cbnz_idx));
+
+            // child: close(ctl_fd)
+            code.push(a64_mov(0, 19));
+            code.push(a64_movz(8, 57)); // SYS_close
+            code.push(a64_svc());
+
+            // vsock_fd = socket(ctl_domain, SOCK_STREAM, 0)
+            code.push(a64_movz(0, ctl_domain));
+            code.push(a64_movz(1, 1));
+            code.push(a64_movz(2, 0));
+            code.push(a64_movz(8, 198));
+            code.push(a64_svc());
+            exit_tbnz.push((code.len(), 0));
+            code.push(0);
+            code.push(a64_mov(19, 0)); // x19 = vsock_fd
+
+            // connect(vsock_fd, &sa_data, 16)
+            code.push(a64_mov(0, 19));
+            code.push(a64_add_imm(1, 24, 16));
+            code.push(a64_movz(2, 16));
+            code.push(a64_movz(8, 203));
+            code.push(a64_svc());
+            exit_tbnz.push((code.len(), 0));
+            code.push(0);
+
+            // tcp_fd = socket(AF_INET=2, SOCK_STREAM, 0)
+            code.push(a64_movz(0, 2));
+            code.push(a64_movz(1, 1));
+            code.push(a64_movz(2, 0));
+            code.push(a64_movz(8, 198));
+            code.push(a64_svc());
+            exit_tbnz.push((code.len(), 0));
+            code.push(0);
+            code.push(a64_mov(20, 0)); // x20 = tcp_fd
+
+            // connect(tcp_fd, &sa_inet, 16)
+            code.push(a64_mov(0, 20));
+            code.push(a64_add_imm(1, 24, 32));
+            code.push(a64_movz(2, 16));
+            code.push(a64_movz(8, 203));
+            code.push(a64_svc());
+            exit_tbnz.push((code.len(), 0));
+            code.push(0);
+
+            // x23 = &buf (data + 80), then split into 2 unidirectional pump processes
+            code.push(a64_add_imm(23, 24, 80));
+            code.push(a64_movz(0, 17));
+            code.push(a64_movz(1, 0));
+            code.push(a64_movz(2, 0));
+            code.push(a64_movz(3, 0));
+            code.push(a64_movz(4, 0));
+            code.push(a64_movz(8, 220)); // SYS_clone
+            code.push(a64_svc());
+            exit_tbnz.push((code.len(), 0));
+            code.push(0);
+            let cbz_pump_idx = code.len();
+            code.push(0); // cbz x0 -> pump_loop (grandchild: src=vsock_fd, dst=tcp_fd)
+
+            // child swaps src/dst: src=tcp_fd, dst=vsock_fd
+            code.push(a64_mov(21, 19));
+            code.push(a64_mov(19, 20));
+            code.push(a64_mov(20, 21));
+
+            // pump_loop: read(src=x19, buf=x23, 4096) -> write_all(dst=x20)
+            let pump_loop = code.len() as i32;
+            code[cbz_pump_idx] = a64_cbz(0, pump_loop - (cbz_pump_idx as i32));
+            code.push(a64_mov(0, 19));
+            code.push(a64_mov(1, 23));
+            code.push(a64_movz(2, 4096));
+            code.push(a64_movz(8, 63)); // SYS_read
+            code.push(a64_svc());
+            code.push(a64_cmp_imm(0, 0));
+            let shut_ble_idx = code.len();
+            code.push(0); // b.le -> shut_exit
+            code.push(a64_mov(21, 0)); // x21 = total_n
+            code.push(a64_movz(22, 0)); // x22 = off
+
+            let write_loop = code.len() as i32;
+            code.push(a64_cmp_reg(22, 21));
+            let bge_idx = code.len() as i32;
+            code.push(a64_bge(pump_loop - bge_idx));
+            code.push(a64_mov(0, 20)); // dst
+            code.push(a64_add_reg(1, 23, 22)); // buf + off
+            code.push(a64_sub_reg(2, 21, 22)); // n - off
+            code.push(a64_movz(8, 64)); // SYS_write
+            code.push(a64_svc());
+            code.push(a64_cmp_imm(0, 0));
+            exit_ble.push(code.len());
+            code.push(0);
+            code.push(a64_add_reg(22, 22, 0)); // off += written
+            let b_write_idx = code.len() as i32;
+            code.push(a64_b(write_loop - b_write_idx));
+
+            // shut_exit: shutdown(dst=x20, SHUT_WR=1)
+            let shut_exit = code.len() as i32;
+            code[shut_ble_idx] = a64_ble(shut_exit - (shut_ble_idx as i32));
+            code.push(a64_mov(0, 20));
+            code.push(a64_movz(1, 1));
+            code.push(a64_movz(8, 210)); // SYS_shutdown
+            code.push(a64_svc());
+
+            // exit_0: exit_group(0)
+            let exit_0 = code.len() as i32;
+            for (idx, reg) in exit_tbnz {
+                code[idx] = a64_tbnz63(reg, exit_0 - (idx as i32));
+            }
+            for idx in exit_bne {
+                code[idx] = a64_bne(exit_0 - (idx as i32));
+            }
+            for idx in exit_ble {
+                code[idx] = a64_ble(exit_0 - (idx as i32));
+            }
+            code.push(a64_movz(0, 0));
+            code.push(a64_movz(8, 94)); // SYS_exit_group
+            code.push(a64_svc());
+
+            let data_idx = code.len() as i32;
+            code[0] = a64_adr(24, data_idx * 4);
+            build_static_elf64(EM_AARCH64, &words_to_le_bytes(&code), &data)
+        }
+        Arch::X86_64 => {
+            let code_block: usize = 512;
+            let data_vaddr = (ELF_VADDR as u32) + (ELF_CODE_OFF as u32) + (code_block as u32);
+            let mut c = Vec::with_capacity(code_block);
+            let mut exit_jumps: Vec<usize> = Vec::new();
+
+            // rt_sigaction(SIGCHLD=17, &sigact_ign, NULL, 8)
+            x64_mov_edi_u32(&mut c, 17);
+            x64_mov_esi_u32(&mut c, data_vaddr + 48);
+            x64_mov_edx_u32(&mut c, 0);
+            x64_mov_r10d_u32(&mut c, 8);
+            x64_mov_eax_u32(&mut c, 13); // SYS_rt_sigaction
+            x64_syscall(&mut c);
+
+            // rt_sigaction(SIGPIPE=13, &sigact_ign, NULL, 8)
+            x64_mov_edi_u32(&mut c, 13);
+            x64_mov_esi_u32(&mut c, data_vaddr + 48);
+            x64_mov_edx_u32(&mut c, 0);
+            x64_mov_r10d_u32(&mut c, 8);
+            x64_mov_eax_u32(&mut c, 13);
+            x64_syscall(&mut c);
+
+            // ctl_fd = socket(ctl_domain, SOCK_STREAM, 0)
+            x64_mov_edi_u32(&mut c, u32::from(ctl_domain));
+            x64_mov_esi_u32(&mut c, 1);
+            x64_mov_edx_u32(&mut c, 0);
+            x64_mov_eax_u32(&mut c, 41); // SYS_socket
+            x64_syscall(&mut c);
+            c.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]); // test rax,rax; js exit
+            exit_jumps.push(c.len() - 4);
+            c.extend_from_slice(&[0x49, 0x89, 0xC4]); // mov r12, rax
+
+            // connect(ctl_fd, &sa_ctl, 16)
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+            x64_mov_esi_u32(&mut c, data_vaddr);
+            x64_mov_edx_u32(&mut c, 16);
+            x64_mov_eax_u32(&mut c, 42); // SYS_connect
+            x64_syscall(&mut c);
+            c.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]);
+            exit_jumps.push(c.len() - 4);
+
+            // main_loop: read 2-byte big-endian guest port into sa_inet.sin_port (+34, +35)
+            let main_loop = c.len();
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+            x64_mov_esi_u32(&mut c, data_vaddr + 34);
+            x64_mov_edx_u32(&mut c, 1);
+            x64_mov_eax_u32(&mut c, 0); // SYS_read
+            x64_syscall(&mut c);
+            c.extend_from_slice(&[0x48, 0x83, 0xF8, 0x01, 0x0F, 0x85, 0, 0, 0, 0]); // cmp rax,1; jne exit
+            exit_jumps.push(c.len() - 4);
+
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+            x64_mov_esi_u32(&mut c, data_vaddr + 35);
+            x64_mov_edx_u32(&mut c, 1);
+            x64_mov_eax_u32(&mut c, 0); // SYS_read
+            x64_syscall(&mut c);
+            c.extend_from_slice(&[0x48, 0x83, 0xF8, 0x01, 0x0F, 0x85, 0, 0, 0, 0]);
+            exit_jumps.push(c.len() - 4);
+
+            // fork() -> parent (or error) loops back to main_loop
+            x64_mov_eax_u32(&mut c, 57); // SYS_fork
+            x64_syscall(&mut c);
+            c.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x85]); // test rax,rax; jnz main_loop
+            let jnz_main = (main_loop as i32) - ((c.len() + 4) as i32);
+            c.extend_from_slice(&jnz_main.to_le_bytes());
+
+            // child: close(ctl_fd)
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+            x64_mov_eax_u32(&mut c, 3); // SYS_close
+            x64_syscall(&mut c);
+
+            // vsock_fd = socket(ctl_domain, SOCK_STREAM, 0)
+            x64_mov_edi_u32(&mut c, u32::from(ctl_domain));
+            x64_mov_esi_u32(&mut c, 1);
+            x64_mov_edx_u32(&mut c, 0);
+            x64_mov_eax_u32(&mut c, 41);
+            x64_syscall(&mut c);
+            c.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]);
+            exit_jumps.push(c.len() - 4);
+            c.extend_from_slice(&[0x49, 0x89, 0xC4]); // mov r12, rax
+
+            // connect(vsock_fd, &sa_data, 16)
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7]);
+            x64_mov_esi_u32(&mut c, data_vaddr + 16);
+            x64_mov_edx_u32(&mut c, 16);
+            x64_mov_eax_u32(&mut c, 42);
+            x64_syscall(&mut c);
+            c.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]);
+            exit_jumps.push(c.len() - 4);
+
+            // tcp_fd = socket(AF_INET=2, SOCK_STREAM, 0)
+            x64_mov_edi_u32(&mut c, 2);
+            x64_mov_esi_u32(&mut c, 1);
+            x64_mov_edx_u32(&mut c, 0);
+            x64_mov_eax_u32(&mut c, 41);
+            x64_syscall(&mut c);
+            c.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]);
+            exit_jumps.push(c.len() - 4);
+            c.extend_from_slice(&[0x49, 0x89, 0xC5]); // mov r13, rax
+
+            // connect(tcp_fd, &sa_inet, 16)
+            c.extend_from_slice(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
+            x64_mov_esi_u32(&mut c, data_vaddr + 32);
+            x64_mov_edx_u32(&mut c, 16);
+            x64_mov_eax_u32(&mut c, 42);
+            x64_syscall(&mut c);
+            c.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]);
+            exit_jumps.push(c.len() - 4);
+
+            // fork() to split into 2 unidirectional pumpers
+            x64_mov_eax_u32(&mut c, 57); // SYS_fork
+            x64_syscall(&mut c);
+            c.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x88, 0, 0, 0, 0]); // test rax,rax; js exit
+            exit_jumps.push(c.len() - 4);
+            c.extend_from_slice(&[0x0F, 0x84, 0, 0, 0, 0]); // jz pump_loop (grandchild: r12=vsock, r13=tcp)
+            let jz_pump_patch = c.len() - 4;
+            c.extend_from_slice(&[0x4D, 0x87, 0xEC]); // xchg r12, r13 (child: r12=tcp, r13=vsock)
+
+            // pump_loop: read(r12, buf, 4096) -> write_all(r13)
+            let pump_loop = c.len();
+            let jz_rel = (pump_loop as i32) - ((jz_pump_patch + 4) as i32);
+            c[jz_pump_patch..jz_pump_patch + 4].copy_from_slice(&jz_rel.to_le_bytes());
+
+            c.extend_from_slice(&[0x4C, 0x89, 0xE7]); // mov rdi, r12
+            x64_mov_esi_u32(&mut c, data_vaddr + 80);
+            x64_mov_edx_u32(&mut c, 4096);
+            x64_mov_eax_u32(&mut c, 0); // SYS_read
+            x64_syscall(&mut c);
+            c.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]); // test rax,rax; jle shut_exit
+            let jle_shut_patch = c.len() - 4;
+            c.extend_from_slice(&[0x49, 0x89, 0xC6]); // mov r14, rax (n)
+            c.extend_from_slice(&[0x45, 0x31, 0xFF]); // xor r15d, r15d (off = 0)
+
+            let write_loop = c.len();
+            c.extend_from_slice(&[0x4D, 0x39, 0xF7, 0x0F, 0x8D]); // cmp r15, r14; jge pump_loop
+            let jge_pump = (pump_loop as i32) - ((c.len() + 4) as i32);
+            c.extend_from_slice(&jge_pump.to_le_bytes());
+
+            c.extend_from_slice(&[0x4C, 0x89, 0xEF]); // mov rdi, r13 (dst)
+            x64_mov_esi_u32(&mut c, data_vaddr + 80);
+            c.extend_from_slice(&[0x4C, 0x01, 0xFE]); // add rsi, r15 (buf + off)
+            c.extend_from_slice(&[0x4C, 0x89, 0xF2]); // mov rdx, r14 (n)
+            c.extend_from_slice(&[0x4C, 0x29, 0xFA]); // sub rdx, r15 (n - off)
+            x64_mov_eax_u32(&mut c, 1); // SYS_write
+            x64_syscall(&mut c);
+            c.extend_from_slice(&[0x48, 0x85, 0xC0, 0x0F, 0x8E, 0, 0, 0, 0]); // test rax,rax; jle exit
+            exit_jumps.push(c.len() - 4);
+            c.extend_from_slice(&[0x49, 0x01, 0xC7]); // add r15, rax
+            let jmp_write = (write_loop as i32) - ((c.len() + 5) as i32);
+            c.push(0xE9);
+            c.extend_from_slice(&jmp_write.to_le_bytes());
+
+            // shut_exit: shutdown(r13, SHUT_WR=1)
+            let shut_exit = c.len();
+            let shut_rel = (shut_exit as i32) - ((jle_shut_patch + 4) as i32);
+            c[jle_shut_patch..jle_shut_patch + 4].copy_from_slice(&shut_rel.to_le_bytes());
+            c.extend_from_slice(&[0x4C, 0x89, 0xEF]); // mov rdi, r13
+            x64_mov_esi_u32(&mut c, 1); // SHUT_WR
+            x64_mov_eax_u32(&mut c, 48); // SYS_shutdown
+            x64_syscall(&mut c);
+
+            // exit_0: exit_group(0)
+            let exit_pos = c.len();
+            for j in exit_jumps {
+                let rel = (exit_pos as i32) - ((j + 4) as i32);
+                c[j..j + 4].copy_from_slice(&rel.to_le_bytes());
+            }
+            x64_mov_edi_u32(&mut c, 0);
+            x64_mov_eax_u32(&mut c, 231); // SYS_exit_group
+            x64_syscall(&mut c);
+
+            assert!(
+                c.len() <= code_block,
+                "port_fwd x86_64 code overflow: {} > {code_block}",
+                c.len()
+            );
+            c.resize(code_block, 0x90);
+            build_static_elf64(EM_X86_64, &c, &data)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn port_forward_parse_accepts_valid_and_rejects_zero() {
+        assert_eq!(
+            PortForward::parse("8080:3000").expect("host:guest"),
+            PortForward {
+                host_port: 8080,
+                guest_port: 3000,
+            }
+        );
+        assert_eq!(
+            PortForward::parse("5173").expect("single port"),
+            PortForward {
+                host_port: 5173,
+                guest_port: 5173,
+            }
+        );
+        assert!(PortForward::parse("0:8000").is_err());
+        assert!(PortForward::parse("8000:0").is_err());
+        assert!(PortForward::parse("abc:80").is_err());
+        assert!(PortForward::parse("70000:80").is_err());
+    }
 
     #[test]
     fn posix_quoting_handles_metacharacters() {
@@ -3312,6 +4078,7 @@ mod tests {
                 emit_vsock_exec_elf(arch, &[(5200, 3)], "/run/s.sh").expect("1-conn"),
                 emit_vsock_exec_elf(arch, &[(5201, 3), (5202, 4)], "/run/r.sh").expect("2-conn"),
                 emit_winch_relay_elf(arch, 5203),
+                emit_port_fwd_elf(arch, VSOCK_PORTFWD_CTL_PORT, VSOCK_PORTFWD_DATA_PORT),
             ] {
                 assert!(elf.len() > ELF_CODE_OFF);
                 assert_eq!(&elf[0..4], b"\x7fELF");
@@ -3411,5 +4178,88 @@ mod tests {
             Some(0),
             "winch_relay without vsock host should cleanly exit 0"
         );
+
+        // 6. `port_fwd` (AF_VSOCK production binary) without vsock host must cleanly exit 0.
+        let pf_vsock = td.path().join("port_fwd_vsock");
+        write_guest_elf(&pf_vsock, &emit_port_fwd_elf(arch, 5398, 5399)).expect("write pf");
+        let st_pf = Command::new(&pf_vsock).status().expect("run pf vsock");
+        assert_eq!(
+            st_pf.code(),
+            Some(0),
+            "port_fwd without vsock host should cleanly exit 0"
+        );
+
+        // 7. Full end-to-end native execution of EVERY instruction of `port_fwd` (rt_sigaction,
+        //    ctl read, fork, reverse-connect data, AF_INET connect, grandchild fork, xchg,
+        //    full-duplex multi-KiB pump, shutdown(SHUT_WR), and clean exit 0) over loopback TCP!
+        let ctl_l = TcpListener::bind("127.0.0.1:0").expect("bind ctl");
+        let data_l = TcpListener::bind("127.0.0.1:0").expect("bind data");
+        let echo_l = TcpListener::bind("127.0.0.1:0").expect("bind echo");
+        let ctl_port = ctl_l.local_addr().expect("ctl addr").port();
+        let data_port = data_l.local_addr().expect("data addr").port();
+        let echo_port = echo_l.local_addr().expect("echo addr").port();
+
+        let make_sa_in = |port: u16| -> [u8; 16] {
+            let mut b = [0u8; 16];
+            b[0..2].copy_from_slice(&2u16.to_le_bytes()); // AF_INET
+            b[2..4].copy_from_slice(&port.to_be_bytes());
+            b[4..8].copy_from_slice(&[127, 0, 0, 1]);
+            b
+        };
+        let pf_loopback = td.path().join("port_fwd_loopback");
+        write_guest_elf(
+            &pf_loopback,
+            &emit_port_fwd_elf_with_addrs(arch, 2, make_sa_in(ctl_port), make_sa_in(data_port)),
+        )
+        .expect("write pf_loopback");
+
+        let echo_thread = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut s, _)) = echo_l.accept() {
+                    std::thread::spawn(move || {
+                        let mut buf = Vec::new();
+                        let _ = s.read_to_end(&mut buf);
+                        let _ = s.write_all(b"ECHO:");
+                        let _ = s.write_all(&buf);
+                        let _ = s.shutdown(Shutdown::Write);
+                    });
+                }
+            }
+        });
+
+        let mut pf_child = Command::new(&pf_loopback)
+            .spawn()
+            .expect("spawn pf_loopback");
+        let (mut ctl_s, _) = ctl_l.accept().expect("accept pf ctl");
+
+        // Send 2 connections with > 4 KiB payloads (forces multiple pump iterations + half-close!).
+        for idx in 0..2u8 {
+            ctl_s
+                .write_all(&echo_port.to_be_bytes())
+                .expect("write port");
+            let (mut data_s, _) = data_l.accept().expect("accept pf data");
+            let payload: Vec<u8> = (0..9000usize)
+                .map(|i| ((i + idx as usize) % 251) as u8)
+                .collect();
+            data_s.write_all(&payload).expect("write payload");
+            data_s.shutdown(Shutdown::Write).expect("shutdown write");
+            let mut resp = Vec::new();
+            data_s.read_to_end(&mut resp).expect("read echoed response");
+            let mut expected = b"ECHO:".to_vec();
+            expected.extend_from_slice(&payload);
+            assert_eq!(
+                resp, expected,
+                "port_fwd loopback echo mismatch on conn {idx}"
+            );
+        }
+
+        drop(ctl_s);
+        let st_loop = pf_child.wait().expect("wait pf_loopback");
+        assert_eq!(
+            st_loop.code(),
+            Some(0),
+            "port_fwd_loopback must exit 0 after ctl EOF"
+        );
+        echo_thread.join().expect("join echo thread");
     }
 }
