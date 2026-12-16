@@ -32,7 +32,7 @@ extern "C" fn handle_cancel_signal(_sig: libc::c_int) {
 #[command(
     name = "ampul",
     version,
-    about = "ampul v2.0 — Sub-second Live-RAM Forking & Zero-Exposure MicroVM Sandbox for AI Agents"
+    about = "ampul — Zero-Trust, Branchable MicroVM Sandbox for AI Agents"
 )]
 struct Cli {
     /// Emit structured JSON output for all commands.
@@ -45,7 +45,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum ImageSubcommand {
-    /// List locally cached v2 ext4 OCI images.
+    /// List locally cached ext4 OCI images.
     Ls,
     /// Import an offline OCI/Docker/rootfs tar archive directly into ampul's sparse ext4 store.
     Import {
@@ -560,7 +560,7 @@ fn run(cli: Cli) -> ampul_core::Result<i32> {
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&images)?);
                 } else if images.is_empty() {
-                    println!("No cached v2 ext4 images. Pull with `ampul pull <image>` or import with `ampul image import <image>`.");
+                    println!("No cached ext4 images. Pull with `ampul pull <image>` or import with `ampul image import <archive>`.");
                 } else {
                     println!(
                         "{:<34} {:<16} {:>9} {:>7}  SOURCE",

@@ -4,13 +4,11 @@
 
 | Version | Supported |
 | ------- | --------- |
-| `2.0.x` (branch `v2`) | Yes |
-| `0.5.x` (`main`) | Security fixes only |
-| `< 0.5` | No |
+| `0.1.x` (`main`) | Yes |
 
-## Security Architecture & Threat Model (`ampul` v2)
+## Security Architecture & Threat Model
 
-`ampul` v2 is engineered for running untrusted code and autonomous AI Coding Agents (including full `--dangerously-skip-permissions` / `--dangerously-bypass-approvals-and-sandbox` modes) inside **real hardware-virtualized Linux MicroVMs** — Apple Silicon `Virtualization.framework` on macOS and Linux KVM `Firecracker` on Linux — with zero shared host kernel and zero background daemon.
+`ampul` is engineered for running untrusted code and autonomous AI Coding Agents (including full `--dangerously-skip-permissions` / `--dangerously-bypass-approvals-and-sandbox` modes) inside **real hardware-virtualized Linux MicroVMs** — Apple Silicon `Virtualization.framework` on macOS and Linux KVM `Firecracker` on Linux — with zero shared host kernel and zero background daemon.
 
 ### Isolation & Zero-Exposure Boundaries
 

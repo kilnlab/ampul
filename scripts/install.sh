@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-# One-line installer for ampul v2 (macOS Apple Silicon Virtualization.framework & Linux KVM Firecracker).
+# One-line installer for ampul (macOS Apple Silicon Virtualization.framework & Linux KVM Firecracker).
 # Zero Homebrew / zero Docker daemon required.
 # Usage: curl -fsSL https://raw.githubusercontent.com/kilnlab/ampul/main/scripts/install.sh | sh
 

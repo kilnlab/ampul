@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AI Coding Agent Parallel Tree-Search Demo using ampul v2 Python SDK.
+"""AI Coding Agent Parallel Tree-Search Demo using ampul's Python SDK.
 
 Demonstrates:
   1. Booting a warm MicroVM session (`~200 ms`), writing a buggy repo, and confirming failure (`~2 ms` exec).
@@ -34,7 +34,7 @@ def find_ampul_bin() -> str:
 
 def main() -> None:
     ampul_bin = find_ampul_bin()
-    with tempfile.TemporaryDirectory(prefix="ampul-v2-tree-search-") as td:
+    with tempfile.TemporaryDirectory(prefix="ampul-tree-search-") as td:
         tmp = Path(td)
         repo = tmp / "repo"
         repo.mkdir()

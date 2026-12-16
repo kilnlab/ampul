@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# End-to-end demo of ampul v2:
+# End-to-end demo of ampul:
 #   1. Verify native hypervisor & minimal kernel (`ampul doctor`)
 #   2. Build a declarative sandbox template + pre-warmed Live-RAM snapshot (`ampul template build`)
 #   3. Fork 4 concurrent MicroVMs in parallel from 1 Live-RAM snapshot + 4 CoW ext4 disks (`ampul fanout`)

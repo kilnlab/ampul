@@ -2,7 +2,7 @@
 
 **Zero-Trust, Branchable MicroVM Sandboxes for AI Agents — one 6.4 MiB local Rust binary, zero Docker daemon, zero secrets in guest RAM.**
 
-`ampul` v2 runs untrusted code and autonomous Coding Agents (`codex --dangerously-bypass-approvals-and-sandbox`, `claude --dangerously-skip-permissions`, Python/Node/Rust toolchains) inside **hardware-virtualized Linux MicroVMs** on Apple Silicon (`Virtualization.framework`, zero `libkrun`) and Linux KVM (`Firecracker`).
+`ampul` runs untrusted code and autonomous Coding Agents (`codex --dangerously-bypass-approvals-and-sandbox`, `claude --dangerously-skip-permissions`, Python/Node/Rust toolchains) inside **hardware-virtualized Linux MicroVMs** on Apple Silicon (`Virtualization.framework`, zero `libkrun`) and Linux KVM (`Firecracker`).
 
 It consumes standard OCI images directly into sparse `ext4` disks (O(1) CoW via APFS `clonefile()` / XFS `FICLONE`), keeps every real API key & OAuth token strictly outside guest RAM via a host-side TLS/WebSocket MITM proxy, forks **4 concurrent Live-RAM MicroVMs in ~350 ms**, and exposes **12 native Stdio MCP tools** (`1–2 ms` warm execution) for Claude Code, Cursor, Codex, and Antigravity.
 
@@ -158,7 +158,7 @@ console.log(res.stdout, res.exec_ms);
 
 ## Security & Maintenance
 
-- See [`SECURITY.md`](SECURITY.md) for the complete v2 threat model and Zero-Exposure invariants.
+- See [`SECURITY.md`](SECURITY.md) for the complete threat model and Zero-Exposure invariants.
 - Reclaim unreferenced caches and historical logs anytime with `ampul gc --dry-run` / `ampul gc --all`.
 - Inspect live sandboxes (no daemon required) with `ampul session ls`.
 

@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "ampul-cli"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "ampul-control",
  "ampul-core",
@@ -26,7 +26,7 @@ dependencies = [
 
 [[package]]
 name = "ampul-control"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "ampul-core",
  "ampul-hypervisor",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "ampul-core"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "libc",
  "serde",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "ampul-hypervisor"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "ampul-core",
  "ampul-image",
@@ -68,7 +68,7 @@ dependencies = [
 
 [[package]]
 name = "ampul-image"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "ampul-core",
  "blake3",
@@ -85,7 +85,7 @@ dependencies = [
 
 [[package]]
 name = "ampul-init"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "ampul-core",
  "libc",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "ampul-netproxy"
-version = "2.0.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "ampul-core",
  "base64",

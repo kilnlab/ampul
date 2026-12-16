@@ -1,5 +1,5 @@
 /**
- * Zero-dependency TypeScript / Node.js SDK for ampul v2 —
+ * Zero-dependency TypeScript / Node.js SDK for ampul —
  * Zero-Trust, Branchable MicroVM Sandboxes for AI Agents.
  *
  * Drives `ampul mcp` over Stdio JSON-RPC 2.0 (with RAII parent-death watchdog) for:

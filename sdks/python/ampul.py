@@ -1,4 +1,4 @@
-"""Zero-dependency Python SDK for ampul v2 — Zero-Trust, Branchable MicroVM Sandboxes.
+"""Zero-dependency Python SDK for ampul — Zero-Trust, Branchable MicroVM Sandboxes.
 
 Drives `ampul mcp` over Stdio JSON-RPC 2.0 (with RAII parent-death watchdog) for:
   - Persistent warm MicroVM sessions (`~1-2 ms` per exec, native file R/W, offline diff, atomic apply)

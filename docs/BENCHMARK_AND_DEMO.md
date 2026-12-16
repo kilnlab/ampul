@@ -1,17 +1,17 @@
-# `ampul` v2 — Sub-Second Live-RAM MicroVM Fan-Out & Zero-Exposure Sandbox (Real Hardware Benchmark & Demo)
+# `ampul` — Sub-Second Live-RAM MicroVM Fan-Out & Zero-Exposure Sandbox (Real Hardware Benchmark & Demo)
 
 > **One local Rust binary. Zero cloud latency. Zero secrets in guest RAM. 4 concurrent hardware-isolated Linux MicroVMs forked from 1 live RAM snapshot in ~240 ms on an Apple M1.**
 
 ---
 
-## Why `ampul` v2 Exists
+## Why `ampul` Exists
 
 AI Coding Agents hit two walls today:
 
 1. **Cloud sandboxes (E2B / Modal / Daytona)** add network round-trips, recurring cost, and ship your proprietary repo + credentials off your machine. Local Docker containers share the host kernel (no hardware isolation) and routinely mount real `~/.env` API keys directly into guest memory where prompt injection can exfiltrate them.
 2. **Best-of-N / Tree-of-Thought parallel agent exploration** breaks on naive sandboxes: sequentially cold-booting 4 isolated VMs and re-initializing their workspace/runtime state burns seconds and gigabytes of disk.
 
-`ampul` v2 solves both locally with **zero libkrun, zero Docker daemon, and zero external dependencies**:
+`ampul` solves both locally with **zero libkrun, zero Docker daemon, and zero external dependencies**:
 
 - **Hardware MicroVM isolation**: Native Apple Silicon `Virtualization.framework` (`macos_vz`) and Linux KVM `Firecracker` (`linux_firecracker`), running a 667 KiB static musl Rust PID 1 (`ampul-init`) inside Linux 7.2.8.
 - **Live-RAM + O(1) CoW Fan-Out (`ampul fanout`)**: Save **1** pre-warmed `.vzsave` live memory snapshot + APFS `clonefile()` / XFS `FICLONE` sparse `ext4` image, then fork **N** concurrent hardware-isolated MicroVMs in parallel — each with an independent `RNDRESEEDCRNG`-rekeyed `/dev/urandom` CSPRNG stream, fresh UTC clock, isolated guest RAM, and isolated CoW disk. Atomically promote the winner in **< 1 ms** (`ampul promote`) and immediately discard losers.

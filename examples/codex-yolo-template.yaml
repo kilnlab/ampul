@@ -1,4 +1,4 @@
-# Declarative ampul v2 template spec for running OpenAI Codex CLI natively inside
+# Declarative ampul template spec for running OpenAI Codex CLI natively inside
 # a hardware-isolated MicroVM (Apple Silicon Virtualization.framework / Linux KVM).
 #
 # 1. Extract the official static musl Linux binary (`codex` + `codex-code-mode-host`)

@@ -1,7 +1,7 @@
 class Ampul < Formula
   desc "Zero-Trust, Branchable MicroVM Sandboxes for AI Agents (zero Docker daemon, zero libkrun)"
   homepage "https://github.com/kilnlab/ampul"
-  version "2.0.0-alpha.1"
+  version "0.1.0"
   license any_of: ["Apache-2.0", "MIT"]
 
   on_macos do
