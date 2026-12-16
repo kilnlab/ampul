@@ -1,0 +1,16 @@
+[package]
+name = "ampul-init"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Static musl Rust PID 1 guest runtime for ampul MicroVMs (zero base-image tool dependency)"
+
+[dependencies]
+ampul-core = { path = "../ampul-core", default-features = false }
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

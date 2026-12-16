@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-command reproducible end-to-end demo of ampul:
-#   1. Seed a real local script/config into a single-file `.amp` MicroVM (`ampul put`, offline)
-#   2. Reproduce a failure inside a real hardware-isolated Linux MicroVM (exit code + stderr captured)
-#   3. Copy ONLY the ~56 KiB `bug.amp` to another directory (simulating a GitHub Issue attachment)
-#   4. Triage offline in < 1 ms (`ampul log`, `ampul show`, native `sqlite3`) — zero VM boot
-#   5. Fork two independent DAG branches (`fix-a`, `fix-b`), test fixes in real MicroVMs, diff `--patch`
-#   6. Selectively apply `/workspace` from the winning branch back to host & verify BLAKE3 integrity
+# End-to-end demo of ampul v2:
+#   1. Verify native hypervisor & minimal kernel (`ampul doctor`)
+#   2. Build a declarative sandbox template + pre-warmed Live-RAM snapshot (`ampul template build`)
+#   3. Fork 4 concurrent MicroVMs in parallel from 1 Live-RAM snapshot + 4 CoW ext4 disks (`ampul fanout`)
+#   4. Inspect offline ext4 diffs (`ampul diff --patch`), apply winning changes back to host (`ampul apply`),
+#      and promote the winning branch while discarding losers (`ampul promote`)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -23,12 +22,12 @@ fi
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
-mkdir -p "$WORK/repo" "$WORK/machine_a" "$WORK/machine_b" "$WORK/applied"
+mkdir -p "$WORK/repo" "$WORK/snap" "$WORK/fanout" "$WORK/applied"
 
 cat > "$WORK/repo/check.sh" << 'EOF'
 #!/bin/sh
 set -eu
-mode=$(cat /workspace/config.txt)
+mode=$(cat /work/config.txt)
 if [ "$mode" != "fixed" ]; then
   echo "FAIL: unexpected config mode='$mode'" >&2
   exit 2
@@ -37,47 +36,50 @@ echo "PASS: mode=$mode"
 EOF
 chmod +x "$WORK/repo/check.sh"
 printf 'broken\n' > "$WORK/repo/config.txt"
+printf 'TOP_SECRET=never-copied-into-guest\n' > "$WORK/repo/.env"
 
-echo "=== 1. Initialize bug.amp & seed ./repo offline (no Docker, no VM boot) ==="
-"$AMP" init "$WORK/machine_a/bug.amp" --image alpine:3.21 --workdir /workspace
-"$AMP" put "$WORK/machine_a/bug.amp" "$WORK/repo" /workspace --note "seed repro"
+cat > "$WORK/ampul.yaml" << EOF
+version: 2
+name: demo-agent:v1
+image: alpine:3.21
+workdir: /work
+resources:
+  vcpus: 2
+  ram_mib: 128
+mounts:
+  - host: $WORK/repo
+    guest: /work
+    mode: cow_sync
+setup:
+  - "ls -la /work"
+EOF
 
-echo
-echo "=== 2. Reproduce failure inside real hardware MicroVM (network=none) ==="
-set +e
-"$AMP" run "$WORK/machine_a/bug.amp" -- /workspace/check.sh
-RC=$?
-set -e
-echo "captured exit code: $RC"
-
-echo
-echo "=== 3. Copy single bug.amp (~56 KiB, zero sidecars) to another directory ==="
-ls -lh "$WORK/machine_a/"
-cp "$WORK/machine_a/bug.amp" "$WORK/machine_b/bug.amp"
-
-echo
-echo "=== 4. Offline triage (0 VM boots): ampul log, ampul show, native sqlite3 ==="
-"$AMP" log "$WORK/machine_b/bug.amp"
-"$AMP" show "$WORK/machine_b/bug.amp" HEAD
-echo "--- native sqlite3 query ---"
-sqlite3 "$WORK/machine_b/bug.amp" "SELECT seq, exit_code, duration_ms, command_json FROM snapshots;"
+echo "=== 1. Host hypervisor readiness ==="
+"$AMP" doctor
 
 echo
-echo "=== 5. Zero-copy DAG fork (< 1 ms) & parallel branch fixes in real MicroVMs ==="
-"$AMP" fork "$WORK/machine_b/bug.amp" fix-a
-"$AMP" fork "$WORK/machine_b/bug.amp" fix-b
-"$AMP" run "$WORK/machine_b/bug.amp" --branch fix-a -- sh -ec 'printf "fixed\n" > /workspace/config.txt && /workspace/check.sh'
-set +e
-"$AMP" run "$WORK/machine_b/bug.amp" --branch fix-b -- sh -ec 'printf "still-bad\n" > /workspace/config.txt && /workspace/check.sh'
-set -e
-"$AMP" branches "$WORK/machine_b/bug.amp"
-echo "--- offline diff main -> fix-a ---"
-"$AMP" diff "$WORK/machine_b/bug.amp" main fix-a --patch
+echo "=== 2. Declarative template build + Live-RAM snapshot (.env excluded by default) ==="
+"$AMP" template build --spec "$WORK/ampul.yaml" --snapshot-out "$WORK/snap"
 
 echo
-echo "=== 6. Apply winning branch (/workspace) back to host & verify archive ==="
-"$AMP" apply "$WORK/machine_b/bug.amp" --ref fix-a --from /workspace --to "$WORK/applied"
-ls -la "$WORK/applied"
-"$AMP" verify "$WORK/machine_b/bug.amp"
+echo "=== 3. Parallel 4-way MicroVM fan-out from 1 Live-RAM snapshot ==="
+"$AMP" fanout \
+  --from-snapshot "$WORK/snap" \
+  --out-dir "$WORK/fanout" \
+  --branches 4 \
+  --cmd "sh -ec 'echo candidate={branch}; if [ \"{branch}\" = \"branch-2\" ]; then printf \"fixed\\n\" > /work/config.txt; fi; /work/check.sh || true'"
+
+echo
+echo "=== 4. Offline ext4 diff against host (0 VM boots) ==="
+"$AMP" diff "$WORK/fanout" --branch branch-2 --against-host "$WORK/repo" --prefix /work --patch
+
+echo
+echo "=== 5. Atomically apply winning branch changes back to host ==="
+"$AMP" apply "$WORK/fanout" --branch branch-2 --from /work --to "$WORK/applied"
+cat "$WORK/applied/config.txt"
+
+echo
+echo "=== 6. Promote winner & discard losing branches ==="
+"$AMP" promote branch-2 --fanout-dir "$WORK/fanout" --target "$WORK/winner.ext4"
 echo
 echo "Demo complete."

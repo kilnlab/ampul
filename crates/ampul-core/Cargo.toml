@@ -1,0 +1,29 @@
+[package]
+name = "ampul-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core narrow-waist contracts, AF_VSOCK wire protocol, ampul.yaml spec, and CoW branch state store"
+
+[features]
+default = ["full"]
+full = [
+    "dep:libc",
+    "dep:serde_yaml",
+    "dep:thiserror",
+]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+libc = { workspace = true, optional = true }
+serde_yaml = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

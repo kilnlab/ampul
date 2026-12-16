@@ -1,7 +1,8 @@
 #!/usr/bin/env sh
 set -eu
 
-# One-line installer for ampul (macOS Apple Silicon & Linux x86_64/aarch64).
+# One-line installer for ampul v2 (macOS Apple Silicon Virtualization.framework & Linux KVM Firecracker).
+# Zero Homebrew / zero Docker daemon required.
 # Usage: curl -fsSL https://raw.githubusercontent.com/kilnlab/ampul/main/scripts/install.sh | sh
 
 REPO="${AMPUL_REPO:-kilnlab/ampul}"
@@ -63,17 +64,9 @@ case ":$PATH:" in
   *) echo "Add ${INSTALL_DIR} to your PATH: export PATH=\"${INSTALL_DIR}:\$PATH\"" ;;
 esac
 
-if [ "$OS" = "Darwin" ]; then
-  if [ ! -f "$HOME/.ampul/lib/libkrun.1.dylib" ] && [ ! -f "/opt/homebrew/lib/libkrun.1.dylib" ]; then
-    echo ""
-    echo "Next step: install libkrun runtime (one-time):"
-    echo "  brew tap slp/krun && brew install libkrun"
-  fi
-else
-  if [ ! -f "$HOME/.ampul/lib/libkrun.so.1" ] && [ ! -f "/usr/lib64/libkrun.so.1" ] && [ ! -f "/usr/lib/x86_64-linux-gnu/libkrun.so.1" ]; then
-    echo ""
-    echo "Next step: install libkrun runtime (one-time):"
-    echo "  # Fedora: sudo dnf install libkrun"
-    echo "  # Or build from source: https://github.com/containers/libkrun"
-  fi
+echo ""
+echo "Verify host hypervisor readiness and cache guest assets:"
+echo "  ampul doctor && ampul prepare-assets"
+if [ "$OS" = "Linux" ]; then
+  echo "  (Linux requires /dev/kvm access and Firecracker in PATH)"
 fi

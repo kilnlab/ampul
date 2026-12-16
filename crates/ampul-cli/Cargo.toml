@@ -1,0 +1,28 @@
+[package]
+name = "ampul-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "ampul v2 CLI — Zero-Trust, Branchable MicroVM Sandbox for AI Agents"
+
+[[bin]]
+name = "ampul"
+path = "src/main.rs"
+
+[dependencies]
+ampul-control.workspace = true
+ampul-core.workspace = true
+ampul-hypervisor.workspace = true
+ampul-image.workspace = true
+ampul-netproxy.workspace = true
+clap.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

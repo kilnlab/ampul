@@ -1,0 +1,24 @@
+[package]
+name = "ampul-control"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Zero-Trust MicroVM sandbox control plane: warm sessions, CowSync diff/apply, Live-RAM fan-out, and Stdio MCP"
+
+[dependencies]
+ampul-core.workspace = true
+ampul-hypervisor.workspace = true
+ampul-image.workspace = true
+ampul-netproxy.workspace = true
+blake3.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

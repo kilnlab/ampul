@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Sign an ampul binary with the Apple Silicon Hypervisor.framework entitlement.
+# Sign an ampul binary with the Apple Silicon Virtualization.framework entitlement.
 # Works with ad-hoc signing (-s -) — no Apple Developer certificate required.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,5 +20,5 @@ if [ ! -f "$BIN" ]; then
 fi
 
 codesign --entitlements "$PLIST" --force -s - "$BIN"
-codesign -d --entitlements - --xml "$BIN" 2>&1 | grep -q "com.apple.security.hypervisor"
-echo "signed $BIN with com.apple.security.hypervisor"
+codesign -d --entitlements - --xml "$BIN" 2>&1 | grep -q "com.apple.security.virtualization"
+echo "signed $BIN with com.apple.security.virtualization"
