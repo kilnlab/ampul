@@ -1,3 +1,4 @@
+pub mod events;
 pub mod mcp;
 pub mod mount;
 pub mod portfwd;
@@ -16,6 +17,10 @@ use ampul_hypervisor::{BackendKind, SandboxStartConfig};
 use ampul_netproxy::PreparedNetworkPolicy;
 use serde::{Deserialize, Serialize};
 
+pub use events::{
+    ActiveSessionRecord, SessionEvent, SessionRegistryGuard, list_active_sessions,
+    materialize_guest_files, render_guest_file_template,
+};
 pub use mcp::{McpServer, run_mcp_stdio_server, split_command_tokens};
 pub use mount::{
     ApplyOptions, ApplyReport, DiffReport, MountSyncReport, apply_ext4_to_host, diff_ext4_vs_ext4,

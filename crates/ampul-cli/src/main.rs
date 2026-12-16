@@ -7,9 +7,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ampul_control::{
     ActivePortForward, ApplyOptions, FanoutOptions, PromoteOptions, RunOptions,
     SnapshotSaveOptions, TemplateBuildOptions, apply_ext4_to_host, build_template,
-    diff_ext4_vs_ext4, diff_ext4_vs_host, load_audit_summary, parse_upstream_override,
-    parse_volume_flag, promote_branch, resolve_disk_source, run_fanout, run_mcp_stdio_server,
-    run_sandbox, save_live_snapshot_bundle, split_command_tokens, stdin_is_tty,
+    diff_ext4_vs_ext4, diff_ext4_vs_host, list_active_sessions, load_audit_summary,
+    parse_upstream_override, parse_volume_flag, promote_branch, resolve_disk_source, run_fanout,
+    run_mcp_stdio_server, run_sandbox, save_live_snapshot_bundle, split_command_tokens,
+    stdin_is_tty,
 };
 use ampul_core::hot_store::HotStateStore;
 use ampul_core::proto::StreamKind;
@@ -147,6 +148,12 @@ enum TemplateSubcommand {
         #[arg(long)]
         allow_sensitive_mount: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum SessionSubcommand {
+    /// List currently live MicroVM sandbox sessions and their audit event JSONL paths.
+    Ls,
 }
 
 #[derive(Subcommand)]
@@ -417,6 +424,11 @@ enum Commands {
         /// Keep losing branch disks instead of discarding them immediately.
         #[arg(long)]
         keep_losers: bool,
+    },
+    /// Inspect live sandbox sessions registered on this host (no daemon required).
+    Session {
+        #[command(subcommand)]
+        sub: SessionSubcommand,
     },
     /// Inspect Zero-Exposure network & credential audit ledger from a run or fan-out report.
     Audit {
@@ -1117,6 +1129,32 @@ fn run(cli: Cli) -> ampul_core::Result<i32> {
                 );
             }
         }
+        Commands::Session { sub } => match sub {
+            SessionSubcommand::Ls => {
+                let sessions = list_active_sessions()?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&sessions)?);
+                } else if sessions.is_empty() {
+                    println!("No live ampul sandbox sessions.");
+                } else {
+                    println!(
+                        "{:<28} {:<7} {:<6} {:<8} {:<24} EVENTS",
+                        "SESSION_ID", "PID", "KIND", "NET", "IMAGE"
+                    );
+                    for s in sessions {
+                        println!(
+                            "{:<28} {:<7} {:<6} {:<8} {:<24} {}",
+                            s.session_id,
+                            s.pid,
+                            s.kind,
+                            s.network_mode.as_str(),
+                            s.image.as_deref().unwrap_or("-"),
+                            s.events_path
+                        );
+                    }
+                }
+            }
+        },
         Commands::Audit { path } => {
             let summary = load_audit_summary(&path)?;
             if cli.json {

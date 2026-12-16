@@ -18,6 +18,7 @@ use ampul_image::runtime_assets::{ensure_initramfs, ensure_kernel};
 use ampul_netproxy::{NetworkAuditEntry, NetworkAuditSummary};
 use serde::{Deserialize, Serialize};
 
+use crate::events::materialize_guest_files;
 use crate::mount::sync_mounts_into_vm;
 use crate::runner::{
     RunAuditBill, combine_mounts, env_upstream_overrides, load_spec_and_policy, merge_guest_env,
@@ -517,6 +518,7 @@ pub fn run_fanout(opts: &FanoutOptions) -> Result<FanoutReport> {
                 })
                 .collect();
             let snap_ref = &snap;
+            let spec_ref = &spec_opt;
             let policy_ref = &policy_opt;
             let workdir_ref = &workdir;
             let extra_env = &opts.env;
@@ -570,6 +572,21 @@ pub fn run_fanout(opts: &FanoutOptions) -> Result<FanoutReport> {
                     let (vm, timing) = restore_host_session_timed(&start_cfg, &live)?;
                     (vm, timing.config_ms, timing.total_ms, Some(timing))
                 };
+
+                if let Some(spec) = spec_ref {
+                    if !spec.guest_files.is_empty() {
+                        let (gf_uid, gf_gid) = if allow_root {
+                            (0, 0)
+                        } else {
+                            (
+                                ampul_core::proto::DEFAULT_UNPRIV_UID,
+                                ampul_core::proto::DEFAULT_UNPRIV_GID,
+                            )
+                        };
+                        let mux = vm.mux()?;
+                        materialize_guest_files(&mux, &spec.guest_files, &guest_env, gf_uid, gf_gid)?;
+                    }
+                }
 
                 let t_exec = Instant::now();
                 let exec_res = vm.exec(

@@ -17,6 +17,7 @@ use ampul_image::runtime_assets::{ensure_initramfs, ensure_kernel};
 use ampul_netproxy::NetworkAuditSummary;
 use serde::{Deserialize, Serialize};
 
+use crate::events::{ActiveSessionRecord, SessionRegistryGuard, materialize_guest_files};
 use crate::mount::{
     ApplyOptions, ApplyReport, DiffReport, MountSyncReport, apply_ext4_to_host, diff_ext4_vs_host,
     normalize_guest_abs, sync_mounts_into_vm, write_guest_file_any_size,
@@ -116,6 +117,7 @@ pub struct WarmSandboxSession {
     default_timeout_ms: Option<u64>,
     max_output_bytes: usize,
     final_audit: NetworkAuditSummary,
+    registry_guard: Option<SessionRegistryGuard>,
 }
 
 impl WarmSandboxSession {
@@ -221,7 +223,8 @@ impl WarmSandboxSession {
             .unwrap_or_default();
 
         // Validate session-level env does not attempt to override declared Zero-Exposure secrets.
-        let _ = merge_guest_env(oci_cfg.as_ref(), &policy_env, &opts.env, &host_secrets)?;
+        let initial_guest_env =
+            merge_guest_env(oci_cfg.as_ref(), &policy_env, &opts.env, &host_secrets)?;
 
         let effective_mounts =
             combine_mounts(opts.spec_path.as_deref(), spec_opt.as_ref(), &opts.mounts);
@@ -233,13 +236,33 @@ impl WarmSandboxSession {
             &opts.ports,
         )?;
 
-        let net_proxy_cfg = policy_opt
+        let mut net_proxy_cfg = policy_opt
             .as_ref()
             .map(|p| p.proxy_config.clone())
             .unwrap_or_else(|| ampul_netproxy::NetProxyConfig {
                 mode: NetworkMode::None,
                 ..Default::default()
             });
+
+        let registry_guard = SessionRegistryGuard::register(ActiveSessionRecord {
+            session_id: session_id.clone(),
+            pid: std::process::id(),
+            kind: "warm".into(),
+            image: opts
+                .image
+                .clone()
+                .or_else(|| spec_opt.as_ref().map(|s| s.image.clone())),
+            spec_path: opts.spec_path.as_ref().map(|p| p.display().to_string()),
+            workdir: workdir.clone(),
+            vcpus,
+            ram_mib,
+            network_mode: net_proxy_cfg.mode,
+            started_at_ms: now_ms(),
+            events_path: String::new(),
+        });
+        if let Some(ref g) = registry_guard {
+            net_proxy_cfg.on_audit_event = Some(g.audit_hook());
+        }
 
         let start_cfg = SandboxStartConfig {
             kernel_path,
@@ -283,6 +306,20 @@ impl WarmSandboxSession {
         } else {
             None
         };
+
+        if let Some(ref spec) = spec_opt {
+            if !spec.guest_files.is_empty() {
+                if let Err(e) =
+                    materialize_guest_files(&mux, &spec.guest_files, &initial_guest_env, uid, gid)
+                {
+                    vm.shutdown();
+                    if let Some(p) = ephemeral_disk {
+                        let _ = std::fs::remove_file(p);
+                    }
+                    return Err(e);
+                }
+            }
+        }
 
         let port_guard = match PortForwardGuard::start(Arc::clone(&mux), &effective_ports) {
             Ok(g) => g,
@@ -330,6 +367,7 @@ impl WarmSandboxSession {
             default_timeout_ms,
             max_output_bytes,
             final_audit: NetworkAuditSummary::default(),
+            registry_guard,
         })
     }
 
@@ -385,6 +423,9 @@ impl WarmSandboxSession {
 
         if let Some((ref mut store, ref br_name)) = self.workspace_store {
             let _ = store.record_turn_dirty(br_name, outcome.fs_dirty, outcome.dirty_gen);
+        }
+        if let Some(ref g) = self.registry_guard {
+            g.record_exec_finished(outcome.exit_code, exec_ms);
         }
 
         let (clean_stdout, out_red) = scrub_secrets_counted(&outcome.stdout, &self.host_secrets);
@@ -482,6 +523,7 @@ impl WarmSandboxSession {
         if let Some(eph) = self.ephemeral_disk.take() {
             let _ = std::fs::remove_file(eph);
         }
+        self.registry_guard.take();
     }
 }
 

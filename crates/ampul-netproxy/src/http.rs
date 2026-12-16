@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs};
+use std::os::fd::AsRawFd;
+use std::os::raw::c_int;
+use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ampul_core::types::{SecretName, SecretValue, StreamingScrubber, scrub_secrets_counted};
 use flate2::read::GzDecoder;
@@ -12,15 +15,56 @@ use crate::cert::EphemeralCa;
 use crate::{AuditAction, NetProxyConfig, NetworkAuditEntry, NetworkAuditSummary, now_ms};
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
-const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+pub(crate) trait ProxySocket: Read + Write {
+    fn raw_fd(&self) -> c_int;
+    fn set_nonblocking(&self, nb: bool);
+}
+
+impl ProxySocket for UnixStream {
+    fn raw_fd(&self) -> c_int {
+        self.as_raw_fd()
+    }
+    fn set_nonblocking(&self, nb: bool) {
+        let _ = UnixStream::set_nonblocking(self, nb);
+    }
+}
+
+impl ProxySocket for TcpStream {
+    fn raw_fd(&self) -> c_int {
+        self.as_raw_fd()
+    }
+    fn set_nonblocking(&self, nb: bool) {
+        let _ = TcpStream::set_nonblocking(self, nb);
+    }
+}
+
+impl ProxySocket for rustls::StreamOwned<rustls::ServerConnection, UnixStream> {
+    fn raw_fd(&self) -> c_int {
+        self.sock.as_raw_fd()
+    }
+    fn set_nonblocking(&self, nb: bool) {
+        let _ = self.sock.set_nonblocking(nb);
+    }
+}
+
+impl ProxySocket for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
+    fn raw_fd(&self) -> c_int {
+        self.sock.as_raw_fd()
+    }
+    fn set_nonblocking(&self, nb: bool) {
+        let _ = self.sock.set_nonblocking(nb);
+    }
+}
 
 pub(crate) struct ProxySharedState {
     pub config: NetProxyConfig,
     pub audit: Arc<Mutex<NetworkAuditSummary>>,
     pub ca: Option<Arc<EphemeralCa>>,
-    pub host_secrets: BTreeMap<SecretName, SecretValue>,
+    pub host_secrets: Arc<Mutex<BTreeMap<SecretName, SecretValue>>>,
 }
 
 struct ParsedHttpRequest {
@@ -30,10 +74,7 @@ struct ParsedHttpRequest {
     body: Vec<u8>,
 }
 
-pub(crate) fn handle_proxy_connection<S: Read + Write>(
-    mut stream: S,
-    state: Arc<ProxySharedState>,
-) {
+pub(crate) fn handle_proxy_connection(mut stream: UnixStream, state: Arc<ProxySharedState>) {
     let req = match read_http_request(&mut stream) {
         Ok(Some(r)) => r,
         Ok(None) => return,
@@ -50,11 +91,7 @@ pub(crate) fn handle_proxy_connection<S: Read + Write>(
     }
 }
 
-fn handle_connect_tunnel<S: Read + Write>(
-    mut stream: S,
-    req: ParsedHttpRequest,
-    state: Arc<ProxySharedState>,
-) {
+fn handle_connect_tunnel(mut stream: UnixStream, req: ParsedHttpRequest, state: Arc<ProxySharedState>) {
     let Some((host, port)) = parse_authority(&req.target, 443) else {
         let _ = write_error_response(&mut stream, 400, "Bad Request", "invalid CONNECT authority");
         return;
@@ -68,7 +105,7 @@ fn handle_connect_tunnel<S: Read + Write>(
         .any(|r| r.matches_host_and_port(&host, Some(port)));
     if !host_allowed {
         record_blocked_l7(
-            &state.audit,
+            &state,
             &host,
             "CONNECT",
             &req.target,
@@ -134,7 +171,7 @@ fn handle_connect_tunnel<S: Read + Write>(
     handle_single_http_request(&mut tls_stream, inner_req, &state, Some((&host, port)));
 }
 
-fn handle_single_http_request<S: Read + Write>(
+fn handle_single_http_request<S: ProxySocket>(
     stream: &mut S,
     mut req: ParsedHttpRequest,
     state: &ProxySharedState,
@@ -145,7 +182,7 @@ fn handle_single_http_request<S: Read + Write>(
         Err((code, reason, detail)) => {
             if code == 403 {
                 let h = header_value(&req.headers, "host").unwrap_or("unknown");
-                record_blocked_l7(&state.audit, h, &req.method, &req.target, &detail);
+                record_blocked_l7(state, h, &req.method, &req.target, &detail);
             }
             let _ = write_error_response(stream, code, reason, &detail);
             return;
@@ -160,7 +197,7 @@ fn handle_single_http_request<S: Read + Write>(
         .any(|r| r.matches(&host_with_port, &req.method, &origin_path));
     if !allowed {
         record_blocked_l7(
-            &state.audit,
+            state,
             &host,
             &req.method,
             &origin_path,
@@ -175,7 +212,7 @@ fn handle_single_http_request<S: Read + Write>(
         return;
     }
 
-    // Zero-Exposure placeholder -> real secret outbound replacement.
+    // Zero-Exposure placeholder -> real secret outbound replacement (with dynamic host JSON reload).
     let mut injected_envs: Vec<String> = Vec::new();
     let mut final_origin_path = origin_path.clone();
 
@@ -203,7 +240,7 @@ fn handle_single_http_request<S: Read + Write>(
             .matches_request(&host_with_port, &req.method, &origin_path)
         {
             record_blocked_l7(
-                &state.audit,
+                state,
                 &host,
                 &req.method,
                 &origin_path,
@@ -221,7 +258,24 @@ fn handle_single_http_request<S: Read + Write>(
             return;
         }
 
-        let real = cred.real_secret.expose();
+        let current_secret = cred.resolve_current_secret();
+        let real = current_secret.expose();
+        if let Ok(mut sec_map) = state.host_secrets.lock() {
+            if let Ok(name) = SecretName::parse(&cred.binding.env) {
+                let changed = sec_map
+                    .get(&name)
+                    .is_none_or(|prev| prev.expose() != real);
+                if changed {
+                    // Retain previous value under a rotated key so both old & fresh tokens stay scrubbed.
+                    if let Some(prev) = sec_map.get(&name).cloned() {
+                        if let Ok(prev_key) = SecretName::parse(&format!("{}_PREV", cred.binding.env)) {
+                            sec_map.insert(prev_key, prev);
+                        }
+                    }
+                    sec_map.insert(name, current_secret.clone());
+                }
+            }
+        }
         for (k, v) in &mut req.headers {
             if !k.eq_ignore_ascii_case("host")
                 && !k.eq_ignore_ascii_case("content-length")
@@ -241,6 +295,13 @@ fn handle_single_http_request<S: Read + Write>(
         injected_envs.push(cred.binding.env.clone());
     }
 
+    let is_ws_upgrade = is_websocket_upgrade_request(&req.method, &req.headers);
+    let secrets_snapshot = state
+        .host_secrets
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+
     let use_tls_upstream = tls_tunnel_authority.is_some();
     let (status_code, redactions) = match forward_to_upstream(
         stream,
@@ -251,53 +312,82 @@ fn handle_single_http_request<S: Read + Write>(
         &req.headers,
         &req.body,
         use_tls_upstream,
+        is_ws_upgrade,
         &state.config,
-        &state.host_secrets,
+        &secrets_snapshot,
     ) {
         Ok(res) => res,
         Err((code, reason, detail)) => {
             if code == 403 {
-                record_blocked_l7(&state.audit, &host, &req.method, &origin_path, &detail);
+                record_blocked_l7(state, &host, &req.method, &origin_path, &detail);
             }
             let _ = write_error_response(stream, code, reason, &detail);
             return;
         }
     };
 
+    let (action, cred_env, detail) = if !injected_envs.is_empty() {
+        let joined = injected_envs.join(",");
+        (
+            AuditAction::AllowedCredentialInjected,
+            Some(joined.clone()),
+            if is_ws_upgrade && status_code == 101 {
+                format!("outbound WebSocket placeholder swapped for {joined}")
+            } else {
+                format!("outbound placeholder swapped for {joined}")
+            },
+        )
+    } else {
+        (
+            AuditAction::AllowedPassthrough,
+            None,
+            if is_ws_upgrade && status_code == 101 {
+                "allowed WebSocket tunnel by L7 policy (no credential injected)".to_string()
+            } else {
+                "allowed by L7 policy (no credential injected)".to_string()
+            },
+        )
+    };
+    let entry = NetworkAuditEntry {
+        timestamp_ms: now_ms(),
+        action,
+        dst_ip: None,
+        host: Some(host),
+        method: Some(req.method),
+        path: Some(origin_path),
+        status_code: Some(status_code),
+        credential_env: cred_env,
+        detail,
+    };
     if let Ok(mut audit) = state.audit.lock() {
         audit.redactions += redactions;
-        let (action, cred_env, detail) = if !injected_envs.is_empty() {
+        if !injected_envs.is_empty() {
             audit.allowed_injections += 1;
-            let joined = injected_envs.join(",");
-            (
-                AuditAction::AllowedCredentialInjected,
-                Some(joined.clone()),
-                format!("outbound placeholder swapped for {joined}"),
-            )
         } else {
             audit.allowed_passthroughs += 1;
-            (
-                AuditAction::AllowedPassthrough,
-                None,
-                "allowed by L7 policy (no credential injected)".to_string(),
-            )
-        };
-        audit.events.push(NetworkAuditEntry {
-            timestamp_ms: now_ms(),
-            action,
-            dst_ip: None,
-            host: Some(host),
-            method: Some(req.method),
-            path: Some(origin_path),
-            status_code: Some(status_code),
-            credential_env: cred_env,
-            detail,
-        });
+        }
+        audit.events.push(entry.clone());
+    }
+    if let Some(ref hook) = state.config.on_audit_event {
+        (hook.0)(&entry);
     }
 }
 
+fn is_websocket_upgrade_request(method: &str, headers: &[(String, String)]) -> bool {
+    if !method.eq_ignore_ascii_case("GET") {
+        return false;
+    }
+    let has_ws_upgrade = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("upgrade") && v.trim().eq_ignore_ascii_case("websocket")
+    });
+    let has_conn_upgrade = headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("connection") && v.to_ascii_lowercase().contains("upgrade")
+    });
+    has_ws_upgrade && has_conn_upgrade
+}
+
 #[allow(clippy::too_many_arguments)]
-fn forward_to_upstream<C: Write>(
+fn forward_to_upstream<C: ProxySocket>(
     client: &mut C,
     host: &str,
     port: u16,
@@ -306,6 +396,7 @@ fn forward_to_upstream<C: Write>(
     headers: &[(String, String)],
     body: &[u8],
     use_tls: bool,
+    is_ws_upgrade: bool,
     config: &NetProxyConfig,
     host_secrets: &BTreeMap<SecretName, SecretValue>,
 ) -> std::result::Result<(u16, usize), (u16, &'static str, String)> {
@@ -354,10 +445,11 @@ fn forward_to_upstream<C: Write>(
         (addrs[0], tls_mode)
     };
 
-    let tcp = TcpStream::connect_timeout(&dial_addr, IO_TIMEOUT)
+    let io_timeout = Duration::from_secs(config.io_timeout_secs.max(1));
+    let tcp = TcpStream::connect_timeout(&dial_addr, CONNECT_TIMEOUT)
         .map_err(|e| (502, "Bad Gateway", format!("upstream connect failed: {e}")))?;
-    let _ = tcp.set_read_timeout(Some(IO_TIMEOUT));
-    let _ = tcp.set_write_timeout(Some(IO_TIMEOUT));
+    let _ = tcp.set_read_timeout(Some(io_timeout));
+    let _ = tcp.set_write_timeout(Some(io_timeout));
 
     let wire_req = build_upstream_http_request(
         host,
@@ -368,21 +460,47 @@ fn forward_to_upstream<C: Write>(
         headers,
         body,
         !host_secrets.is_empty(),
+        is_ws_upgrade,
     );
 
     match upstream_tls_mode {
-        UpstreamTls::Plain => exchange_upstream_stream(tcp, client, &wire_req, host_secrets),
+        UpstreamTls::Plain => exchange_upstream_stream(
+            tcp,
+            client,
+            &wire_req,
+            is_ws_upgrade,
+            io_timeout,
+            host_secrets,
+        ),
         UpstreamTls::WebPkiRoots => {
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            exchange_upstream_tls(tcp, host, roots, client, &wire_req, host_secrets)
+            exchange_upstream_tls(
+                tcp,
+                host,
+                roots,
+                client,
+                &wire_req,
+                is_ws_upgrade,
+                io_timeout,
+                host_secrets,
+            )
         }
         UpstreamTls::CustomCa(ca_der) => {
             let mut roots = rustls::RootCertStore::empty();
             roots
                 .add(CertificateDer::from(ca_der))
                 .map_err(|e| (502, "Bad Gateway", format!("invalid custom upstream CA: {e}")))?;
-            exchange_upstream_tls(tcp, host, roots, client, &wire_req, host_secrets)
+            exchange_upstream_tls(
+                tcp,
+                host,
+                roots,
+                client,
+                &wire_req,
+                is_ws_upgrade,
+                io_timeout,
+                host_secrets,
+            )
         }
     }
 }
@@ -393,12 +511,15 @@ enum UpstreamTls {
     CustomCa(Vec<u8>),
 }
 
-fn exchange_upstream_tls<C: Write>(
+#[allow(clippy::too_many_arguments)]
+fn exchange_upstream_tls<C: ProxySocket>(
     tcp: TcpStream,
     sni_host: &str,
     roots: rustls::RootCertStore,
     client: &mut C,
     wire_req: &[u8],
+    is_ws_upgrade: bool,
+    io_timeout: Duration,
     host_secrets: &BTreeMap<SecretName, SecretValue>,
 ) -> std::result::Result<(u16, usize), (u16, &'static str, String)> {
     #[allow(deprecated)]
@@ -415,13 +536,22 @@ fn exchange_upstream_tls<C: Write>(
     let conn = rustls::ClientConnection::new(client_cfg, server_name)
         .map_err(|e| (502, "Bad Gateway", format!("rustls client init: {e}")))?;
     let tls_stream = rustls::StreamOwned::new(conn, tcp);
-    exchange_upstream_stream(tls_stream, client, wire_req, host_secrets)
+    exchange_upstream_stream(
+        tls_stream,
+        client,
+        wire_req,
+        is_ws_upgrade,
+        io_timeout,
+        host_secrets,
+    )
 }
 
-fn exchange_upstream_stream<S: Read + Write, C: Write>(
+fn exchange_upstream_stream<S: ProxySocket, C: ProxySocket>(
     mut stream: S,
     client: &mut C,
     wire_req: &[u8],
+    is_ws_upgrade: bool,
+    io_timeout: Duration,
     host_secrets: &BTreeMap<SecretName, SecretValue>,
 ) -> std::result::Result<(u16, usize), (u16, &'static str, String)> {
     stream
@@ -463,7 +593,40 @@ fn exchange_upstream_stream<S: Read + Write, C: Write>(
         return Err((502, "Bad Gateway", "empty response from upstream".into()));
     }
 
-    // Phase 2: If upstream returned SSE (`text/event-stream`), stream live through StreamingScrubber!
+    // Phase 2a: If client requested WebSocket upgrade and upstream answered 101 Switching Protocols,
+    // forward scrubbed 101 headers and enter full-duplex bidirectional WebSocket MITM splice.
+    if is_ws_upgrade {
+        if let Some(hend) = header_end {
+            let status_line = String::from_utf8_lossy(&resp[..hend - 4])
+                .lines()
+                .next()
+                .unwrap_or("")
+                .to_string();
+            let status_code = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            if status_code == 101 {
+                let (clean_head, head_redactions) =
+                    scrub_secrets_counted(&resp[..hend], host_secrets);
+                if client.write_all(&clean_head).is_err() || client.flush().is_err() {
+                    return Ok((101, head_redactions));
+                }
+                let initial_ws = &resp[hend..];
+                let ws_redactions = splice_websocket_bidirectional(
+                    client,
+                    &mut stream,
+                    initial_ws,
+                    io_timeout,
+                    host_secrets,
+                );
+                return Ok((101, head_redactions + ws_redactions));
+            }
+        }
+    }
+
+    // Phase 2b: If upstream returned SSE (`text/event-stream`), stream live through StreamingScrubber!
     if let Some(hend) = header_end {
         let head_str = String::from_utf8_lossy(&resp[..hend - 4]);
         let is_sse = head_str.lines().skip(1).any(|line| {
@@ -506,6 +669,142 @@ fn exchange_upstream_stream<S: Read + Write, C: Write>(
     let _ = client.write_all(&scrubbed_wire);
     let _ = client.flush();
     Ok((status_code, redactions))
+}
+
+/// Length-preserving secret redaction for RFC 6455 unmasked server->client WebSocket data
+/// (replaces any echoed secret with exact-length `*` bytes so WebSocket frame lengths stay valid).
+fn scrub_length_preserving(data: &mut [u8], secrets: &BTreeMap<SecretName, SecretValue>) -> usize {
+    if secrets.is_empty() || data.is_empty() {
+        return 0;
+    }
+    let mut redactions = 0usize;
+    for sec in secrets.values() {
+        let needle = sec.expose().as_bytes();
+        if needle.len() < 4 || needle.len() > data.len() {
+            continue;
+        }
+        let mut i = 0usize;
+        while i + needle.len() <= data.len() {
+            if &data[i..i + needle.len()] == needle {
+                data[i..i + needle.len()].fill(b'*');
+                redactions += 1;
+                i += needle.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    redactions
+}
+
+fn write_all_nb<W: ProxySocket>(w: &mut W, mut data: &[u8], timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !data.is_empty() {
+        match w.write(data) {
+            Ok(0) => return false,
+            Ok(n) => data = &data[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                let mut pfd = libc::pollfd {
+                    fd: w.raw_fd(),
+                    events: libc::POLLOUT,
+                    revents: 0,
+                };
+                unsafe {
+                    libc::poll(&mut pfd, 1, 20);
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    let _ = w.flush();
+    true
+}
+
+fn splice_websocket_bidirectional<C: ProxySocket, U: ProxySocket>(
+    client: &mut C,
+    upstream: &mut U,
+    initial_from_upstream: &[u8],
+    idle_timeout: Duration,
+    host_secrets: &BTreeMap<SecretName, SecretValue>,
+) -> usize {
+    let mut redactions = 0usize;
+    client.set_nonblocking(true);
+    upstream.set_nonblocking(true);
+
+    if !initial_from_upstream.is_empty() {
+        let mut init = initial_from_upstream.to_vec();
+        redactions += scrub_length_preserving(&mut init, host_secrets);
+        if !write_all_nb(client, &init, idle_timeout) {
+            return redactions;
+        }
+    }
+
+    let mut c_buf = [0u8; 16 * 1024];
+    let mut u_buf = [0u8; 16 * 1024];
+    let mut last_activity = Instant::now();
+
+    loop {
+        let mut progressed = false;
+
+        // Client -> Upstream
+        loop {
+            match client.read(&mut c_buf) {
+                Ok(0) => return redactions,
+                Ok(n) => {
+                    progressed = true;
+                    last_activity = Instant::now();
+                    if !write_all_nb(upstream, &c_buf[..n], idle_timeout) {
+                        return redactions;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => return redactions,
+            }
+        }
+
+        // Upstream -> Client (length-preserving secret redaction on unmasked server frames)
+        loop {
+            match upstream.read(&mut u_buf) {
+                Ok(0) => return redactions,
+                Ok(n) => {
+                    progressed = true;
+                    last_activity = Instant::now();
+                    redactions += scrub_length_preserving(&mut u_buf[..n], host_secrets);
+                    if !write_all_nb(client, &u_buf[..n], idle_timeout) {
+                        return redactions;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => return redactions,
+            }
+        }
+
+        if !progressed {
+            if last_activity.elapsed() >= idle_timeout {
+                break;
+            }
+            let mut pfds = [
+                libc::pollfd {
+                    fd: client.raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: upstream.raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 50) };
+            if rc < 0 {
+                break;
+            }
+        }
+    }
+    redactions
 }
 
 fn stream_sse_response<S: Read, C: Write>(
@@ -653,6 +952,7 @@ fn build_upstream_http_request(
     headers: &[(String, String)],
     body: &[u8],
     clamp_accept_encoding: bool,
+    is_ws_upgrade: bool,
 ) -> Vec<u8> {
     let default_port = if use_tls { 443 } else { 80 };
     let host_hdr = if port == default_port {
@@ -668,27 +968,41 @@ fn build_upstream_http_request(
         if k.eq_ignore_ascii_case("host")
             || k.eq_ignore_ascii_case("proxy-connection")
             || k.eq_ignore_ascii_case("proxy-authorization")
-            || k.eq_ignore_ascii_case("connection")
             || k.eq_ignore_ascii_case("content-length")
             || k.eq_ignore_ascii_case("transfer-encoding")
         {
             continue;
         }
-        if clamp_accept_encoding && k.eq_ignore_ascii_case("accept-encoding") {
+        if !is_ws_upgrade && k.eq_ignore_ascii_case("connection") {
+            continue;
+        }
+        // When secrets are configured on WebSockets, disable permessage-deflate so length-preserving
+        // redaction can inspect unmasked server->client frames reliably.
+        if is_ws_upgrade
+            && clamp_accept_encoding
+            && k.eq_ignore_ascii_case("sec-websocket-extensions")
+        {
+            continue;
+        }
+        if !is_ws_upgrade && clamp_accept_encoding && k.eq_ignore_ascii_case("accept-encoding") {
             saw_accept_enc = true;
             out.extend_from_slice(b"Accept-Encoding: gzip, identity\r\n");
             continue;
         }
         out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
-    if clamp_accept_encoding && !saw_accept_enc {
+    if !is_ws_upgrade && clamp_accept_encoding && !saw_accept_enc {
         out.extend_from_slice(b"Accept-Encoding: gzip, identity\r\n");
     }
-    if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
-        out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+    if is_ws_upgrade {
+        out.extend_from_slice(b"\r\n");
+    } else {
+        if !body.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
+            out.extend_from_slice(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        }
+        out.extend_from_slice(b"Connection: close\r\n\r\n");
+        out.extend_from_slice(body);
     }
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
-    out.extend_from_slice(body);
     out
 }
 
@@ -858,7 +1172,7 @@ fn read_http_request<R: Read>(
                 .parse::<usize>()
                 .map_err(|_| "invalid Content-Length".to_string())?;
             if parsed > MAX_HTTP_BODY_BYTES {
-                return Err("Content-Length exceeds 4 MiB limit".into());
+                return Err("Content-Length exceeds 16 MiB limit".into());
             }
             if let Some(prev) = content_length {
                 if prev != parsed {
@@ -903,7 +1217,7 @@ fn read_http_request<R: Read>(
                 Ok(0) => break,
                 Ok(n) => {
                     if body.len() + n > MAX_HTTP_BODY_BYTES {
-                        return Err("chunked request body exceeds 4 MiB limit".into());
+                        return Err("chunked request body exceeds 16 MiB limit".into());
                     }
                     body.extend_from_slice(&tmp[..n]);
                 }
@@ -1047,25 +1361,29 @@ fn write_error_response<W: Write>(
 }
 
 fn record_blocked_l7(
-    audit: &Arc<Mutex<NetworkAuditSummary>>,
+    state: &ProxySharedState,
     host: &str,
     method: &str,
     path: &str,
     detail: &str,
 ) {
-    if let Ok(mut a) = audit.lock() {
+    let entry = NetworkAuditEntry {
+        timestamp_ms: now_ms(),
+        action: AuditAction::BlockedL7,
+        dst_ip: None,
+        host: Some(host.to_string()),
+        method: Some(method.to_string()),
+        path: Some(path.to_string()),
+        status_code: Some(403),
+        credential_env: None,
+        detail: detail.to_string(),
+    };
+    if let Ok(mut a) = state.audit.lock() {
         a.blocked_l7_hosts.push(host.to_string());
-        a.events.push(NetworkAuditEntry {
-            timestamp_ms: now_ms(),
-            action: AuditAction::BlockedL7,
-            dst_ip: None,
-            host: Some(host.to_string()),
-            method: Some(method.to_string()),
-            path: Some(path.to_string()),
-            status_code: Some(403),
-            credential_env: None,
-            detail: detail.to_string(),
-        });
+        a.events.push(entry.clone());
+    }
+    if let Some(ref hook) = state.config.on_audit_event {
+        (hook.0)(&entry);
     }
 }
 
@@ -1217,5 +1535,192 @@ mod tests {
         assert!(text.contains("data: hi "));
         assert!(text.contains(" done\n\n"));
         assert!(!text.contains("sk-split-secret-token-42"));
+    }
+
+    #[test]
+    fn reloads_host_json_oauth_token_live_and_generates_synthetic_jwt() {
+        let tmp = tempfile::tempdir().unwrap();
+        let auth_path = tmp.path().join("auth.json");
+        std::fs::write(
+            &auth_path,
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"real-oauth-token-v1","account_id":"11111111-2222-3333-4444-555555555555"}}"#,
+        )
+        .unwrap();
+
+        let yaml = format!(
+            r#"
+version: "2"
+image: alpine:3.21
+network:
+  mode: proxy
+  io_timeout_secs: 180
+  allow:
+    - host: chatgpt.com
+      paths: ["/backend-api/codex/*"]
+      methods: ["GET", "POST"]
+credentials:
+  - env: CODEX_ACCESS_TOKEN
+    from_host_json_file:
+      path: "{}"
+      pointer: "/tokens/access_token"
+      reload_on_request: true
+    placeholder_format: jwt
+    hosts: ["chatgpt.com"]
+    paths: ["/backend-api/codex/*"]
+    methods: ["GET", "POST"]
+  - env: CODEX_ACCOUNT_ID
+    from_host_json_file:
+      path: "{}"
+      pointer: "/tokens/account_id"
+    placeholder_format: uuid
+    hosts: ["chatgpt.com"]
+    paths: ["/backend-api/codex/*"]
+    methods: ["GET", "POST"]
+"#,
+            auth_path.display(),
+            auth_path.display()
+        );
+        let policy = crate::PreparedNetworkPolicy::from_yaml_str(&yaml, |_| None).unwrap();
+        assert_eq!(policy.proxy_config.io_timeout_secs, 180);
+
+        let jwt_ph = &policy.placeholders["CODEX_ACCESS_TOKEN"];
+        assert_eq!(jwt_ph.split('.').count(), 3, "synthetic JWT must have 3 parts");
+        assert!(!jwt_ph.contains("real-oauth-token-v1"));
+        let uuid_ph = &policy.placeholders["CODEX_ACCOUNT_ID"];
+        assert_eq!(uuid_ph.len(), 36);
+        assert_ne!(uuid_ph, "11111111-2222-3333-4444-555555555555");
+
+        let cred = &policy.proxy_config.credentials[0];
+        assert_eq!(cred.resolve_current_secret().expose(), "real-oauth-token-v1");
+
+        // Simulate host refreshing OAuth token on disk while sandbox is running!
+        std::fs::write(
+            &auth_path,
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"real-oauth-token-v2-refreshed","account_id":"11111111-2222-3333-4444-555555555555"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cred.resolve_current_secret().expose(),
+            "real-oauth-token-v2-refreshed"
+        );
+    }
+
+    #[test]
+    fn upgrades_websocket_mitm_and_injects_credential_on_handshake() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen_auth = Arc::new(Mutex::new(String::new()));
+        let seen_auth_t = Arc::clone(&seen_auth);
+
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req_buf = [0u8; 4096];
+            let n = sock.read(&mut req_buf).unwrap();
+            let req_str = String::from_utf8_lossy(&req_buf[..n]).to_string();
+            for line in req_str.lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    if k.trim().eq_ignore_ascii_case("authorization") {
+                        *seen_auth_t.lock().unwrap() = v.trim().to_string();
+                    }
+                }
+            }
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: fakeaccept\r\n\r\n",
+            )
+            .unwrap();
+            sock.flush().unwrap();
+
+            // Read client frame and echo back with a leaked secret to test length-preserving redaction!
+            let mut frame = [0u8; 64];
+            let fn_len = sock.read(&mut frame).unwrap();
+            assert_eq!(&frame[..fn_len], b"ping-from-guest");
+            sock.write_all(b"echo:sk-ws-secret-9876:done").unwrap();
+            sock.flush().unwrap();
+        });
+
+        let mut cfg = NetProxyConfig {
+            mode: ampul_core::spec::NetworkMode::Proxy,
+            allow_rules: vec![ampul_core::spec::EgressAllowRule {
+                host: "ws.test.local".into(),
+                paths: vec!["/v1/*".into()],
+                methods: vec!["GET".into()],
+                ports: vec![],
+            }],
+            credentials: vec![crate::ResolvedCredential {
+                binding: ampul_core::spec::CredentialBinding {
+                    env: "WS_TOKEN".into(),
+                    from_host_env: None,
+                    from_host_json_file: None,
+                    hosts: vec!["ws.test.local".into()],
+                    paths: vec!["/v1/*".into()],
+                    methods: vec!["GET".into()],
+                    placeholder_prefix: None,
+                    placeholder_format: ampul_core::spec::PlaceholderFormat::Token,
+                },
+                placeholder: "amp_tok_ws_placeholder".into(),
+                real_secret: SecretValue::new("sk-ws-secret-9876"),
+                reload_source: crate::CredentialReloadSource::Static,
+            }],
+            io_timeout_secs: 5,
+            ..Default::default()
+        };
+        cfg.local_upstream_overrides
+            .insert("ws.test.local".into(), ("127.0.0.1".into(), port));
+
+        let mut secrets = BTreeMap::new();
+        secrets.insert(
+            SecretName::parse("WS_TOKEN").unwrap(),
+            SecretValue::new("sk-ws-secret-9876"),
+        );
+        let events_seen = Arc::new(Mutex::new(Vec::new()));
+        let ev_t = Arc::clone(&events_seen);
+        cfg.on_audit_event = Some(crate::AuditEventHook(Arc::new(move |e| {
+            ev_t.lock().unwrap().push(e.clone());
+        })));
+
+        let shared = Arc::new(ProxySharedState {
+            config: cfg,
+            audit: Arc::new(Mutex::new(NetworkAuditSummary::default())),
+            ca: None,
+            host_secrets: Arc::new(Mutex::new(secrets)),
+        });
+
+        let (mut client, worker) = UnixStream::pair().unwrap();
+        let h = std::thread::spawn(move || handle_proxy_connection(worker, shared));
+
+        client
+            .write_all(
+                b"GET http://ws.test.local/v1/responses HTTP/1.1\r\nHost: ws.test.local\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer amp_tok_ws_placeholder\r\n\r\n",
+            )
+            .unwrap();
+        client.flush().unwrap();
+
+        // Read 101 handshake
+        let mut resp_head = vec![0u8; 512];
+        let n = client.read(&mut resp_head).unwrap();
+        let head_str = String::from_utf8_lossy(&resp_head[..n]);
+        assert!(head_str.starts_with("HTTP/1.1 101"), "got: {head_str}");
+
+        // Exchange full-duplex payload over upgraded tunnel
+        client.write_all(b"ping-from-guest").unwrap();
+        client.flush().unwrap();
+        let mut echo_buf = [0u8; 64];
+        let en = client.read(&mut echo_buf).unwrap();
+        let echo_str = String::from_utf8_lossy(&echo_buf[..en]);
+        assert!(!echo_str.contains("sk-ws-secret-9876"));
+        assert_eq!(echo_str.len(), "echo:sk-ws-secret-9876:done".len());
+        assert!(echo_str.starts_with("echo:***") && echo_str.ends_with(":done"));
+
+        drop(client);
+        h.join().unwrap();
+        srv.join().unwrap();
+
+        assert_eq!(*seen_auth.lock().unwrap(), "Bearer sk-ws-secret-9876");
+        let evs = events_seen.lock().unwrap();
+        assert_eq!(evs.len(), 1);
+        assert_eq!(evs[0].action, AuditAction::AllowedCredentialInjected);
+        assert_eq!(evs[0].status_code, Some(101));
     }
 }

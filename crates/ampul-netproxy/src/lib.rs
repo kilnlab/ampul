@@ -3,16 +3,18 @@ mod http;
 mod policy;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt;
 use std::io::{Read, Write};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
 use std::os::raw::c_int;
 use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ampul_core::error::Result;
+use ampul_core::error::{Error, Result};
 use ampul_core::spec::{CredentialBinding, EgressAllowRule, NetworkMode};
 use ampul_core::types::{SecretName, SecretValue, scrub_secrets, scrub_secrets_counted};
 use serde::{Deserialize, Serialize};
@@ -29,7 +31,7 @@ const GATEWAY_MAC: [u8; 6] = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02];
 const NUM_TCP_SLOTS: usize = 24;
 const TCP_BUF_BYTES: usize = 64 * 1024;
 const BRIDGE_BUF_CAP: usize = 128 * 1024;
-const WORKER_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_PROXY_IO_TIMEOUT_SECS: u64 = 300;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,12 +66,83 @@ pub struct NetworkAuditSummary {
     pub events: Vec<NetworkAuditEntry>,
 }
 
+/// Live callback invoked whenever the north-boundary proxy records an audit event
+/// (L3 drop, L7 block, credential injection, or passthrough).
+pub type AuditEventCallback = Arc<dyn Fn(&NetworkAuditEntry) + Send + Sync>;
+
+/// Wrapper providing `Debug` + `Clone` for an optional live audit callback.
+#[derive(Clone)]
+pub struct AuditEventHook(pub AuditEventCallback);
+
+impl fmt::Debug for AuditEventHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("AuditEventHook(..)")
+    }
+}
+
+/// Read a string secret from a host JSON file using an RFC 6901 JSON Pointer (e.g. `/tokens/access_token`).
+pub fn read_host_json_secret(path: &Path, pointer: &str) -> Result<String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| {
+        Error::MissingSecret(format!(
+            "failed to read host JSON credential file '{}' ({pointer}): {e}",
+            path.display()
+        ))
+    })?;
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+        Error::MissingSecret(format!(
+            "invalid JSON in host credential file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    let found = val
+        .pointer(pointer)
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            Error::MissingSecret(format!(
+                "missing non-empty string at JSON pointer '{pointer}' in '{}'",
+                path.display()
+            ))
+        })?;
+    Ok(found.to_string())
+}
+
+/// Optional live reload source for a host-side secret (enables dynamic OAuth token refresh).
+#[derive(Clone, Debug)]
+pub enum CredentialReloadSource {
+    Static,
+    HostJsonFile {
+        path: PathBuf,
+        pointer: String,
+        reload_on_request: bool,
+    },
+}
+
 /// Host-only runtime secret binding (maps guest random placeholder -> host-only real secret).
 #[derive(Clone, Debug)]
 pub struct ResolvedCredential {
     pub binding: CredentialBinding,
     pub placeholder: String,
     pub real_secret: SecretValue,
+    pub reload_source: CredentialReloadSource,
+}
+
+impl ResolvedCredential {
+    /// Resolve the current real secret on the host, dynamically re-reading the JSON file
+    /// when `reload_on_request` is enabled (falling back to startup value if file is mid-write).
+    pub fn resolve_current_secret(&self) -> SecretValue {
+        if let CredentialReloadSource::HostJsonFile {
+            path,
+            pointer,
+            reload_on_request: true,
+        } = &self.reload_source
+        {
+            if let Ok(fresh) = read_host_json_secret(path, pointer) {
+                return SecretValue::new(fresh);
+            }
+        }
+        self.real_secret.clone()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +155,10 @@ pub struct NetProxyConfig {
     pub credentials: Vec<ResolvedCredential>,
     /// Block private/loopback/link-local IPs for non-overridden DNS resolutions (default true).
     pub block_private_ips: bool,
+    /// Upstream read & streaming idle timeout in seconds (default 300s for LLM SSE/WebSocket streams).
+    pub io_timeout_secs: u64,
+    /// Optional live audit callback invoked on each L3/L7/injection event.
+    pub on_audit_event: Option<AuditEventHook>,
     /// Optional local upstream overrides (`host -> (ip, port)`) for offline/adversarial testing.
     pub local_upstream_overrides: BTreeMap<String, (String, u16)>,
     /// Optional custom TLS root CA DER bytes for TLS-enabled local upstream overrides.
@@ -98,6 +175,8 @@ impl Default for NetProxyConfig {
             allow_rules: Vec::new(),
             credentials: Vec::new(),
             block_private_ips: true,
+            io_timeout_secs: DEFAULT_PROXY_IO_TIMEOUT_SECS,
+            on_audit_event: None,
             local_upstream_overrides: BTreeMap::new(),
             local_upstream_tls_ca_der: None,
         }
@@ -107,13 +186,13 @@ impl Default for NetProxyConfig {
 /// Host-side Zero-Exposure north-boundary L3 firewall + `smoltcp` HTTP/HTTPS TLS MITM proxy.
 /// - Enforces fail-closed L3 filtering BEFORE packets enter `smoltcp` (blocking cloud metadata,
 ///   direct internet IPs, IPv6, and UDP DNS tunneling, recording unicast attempts in `blocked_l3_ips`).
-/// - Under `NetworkMode::Proxy`, serves an HTTP/1.1 & HTTPS CONNECT/TLS MITM proxy on `gateway_ip:proxy_port`
-///   enforcing `Host + Path + Method` allowlists and swapping guest random placeholders for host-only
-///   real secrets strictly on the outbound wire.
+/// - Under `NetworkMode::Proxy`, serves an HTTP/1.1, SSE, & WebSocket (`wss://`) CONNECT/TLS MITM
+///   proxy on `gateway_ip:proxy_port` enforcing `Host + Path + Method` allowlists and swapping guest
+///   random placeholders for host-only real secrets strictly on the outbound wire.
 pub struct ZeroExposureProxy {
     audit: Arc<Mutex<NetworkAuditSummary>>,
     ca: Option<Arc<EphemeralCa>>,
-    host_secrets: BTreeMap<SecretName, SecretValue>,
+    host_secrets: Arc<Mutex<BTreeMap<SecretName, SecretValue>>>,
     stop: Arc<AtomicBool>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -139,18 +218,19 @@ impl ZeroExposureProxy {
             None
         };
 
-        let mut host_secrets = BTreeMap::new();
+        let mut host_secrets_map = BTreeMap::new();
         for cred in &config.credentials {
             if let Ok(name) = SecretName::parse(&cred.binding.env) {
-                host_secrets.insert(name, cred.real_secret.clone());
+                host_secrets_map.insert(name, cred.real_secret.clone());
             }
         }
+        let host_secrets = Arc::new(Mutex::new(host_secrets_map));
 
         let shared = Arc::new(http::ProxySharedState {
             config,
             audit: Arc::clone(&audit),
             ca: ca.clone(),
-            host_secrets: host_secrets.clone(),
+            host_secrets: Arc::clone(&host_secrets),
         });
         let stop_t = Arc::clone(&stop);
 
@@ -187,16 +267,21 @@ impl ZeroExposureProxy {
         self.ca.as_deref().map(EphemeralCa::ca_cert_der)
     }
 
-    pub fn host_secrets(&self) -> &BTreeMap<SecretName, SecretValue> {
-        &self.host_secrets
+    pub fn host_secrets(&self) -> BTreeMap<SecretName, SecretValue> {
+        self.host_secrets
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn scrub_bytes(&self, bytes: &[u8]) -> Vec<u8> {
-        scrub_secrets(bytes, &self.host_secrets)
+        let map = self.host_secrets();
+        scrub_secrets(bytes, &map)
     }
 
     pub fn scrub_bytes_counted(&self, bytes: &[u8]) -> (Vec<u8>, usize) {
-        scrub_secrets_counted(bytes, &self.host_secrets)
+        let map = self.host_secrets();
+        scrub_secrets_counted(bytes, &map)
     }
 
     pub fn record_redactions(&self, count: usize) {
@@ -395,9 +480,10 @@ fn run_smoltcp_proxy_loop(
                     )
                 {
                     if let Ok((loop_end, worker_end)) = UnixStream::pair() {
+                        let io_timeout = Duration::from_secs(shared.config.io_timeout_secs.max(1));
                         let _ = loop_end.set_nonblocking(true);
-                        let _ = worker_end.set_read_timeout(Some(WORKER_IO_TIMEOUT));
-                        let _ = worker_end.set_write_timeout(Some(WORKER_IO_TIMEOUT));
+                        let _ = worker_end.set_read_timeout(Some(io_timeout));
+                        let _ = worker_end.set_write_timeout(Some(io_timeout));
                         let st = Arc::clone(&shared);
                         let _ = std::thread::Builder::new()
                             .name("ampul-proxy-conn".into())
@@ -609,19 +695,23 @@ fn filter_l2_l3_frame(
                     dst == [255, 255, 255, 255] || dst == subnet_bcast || dst[0] >= 224;
                 if !is_bcast_or_mcast {
                     let ip_s = format!("{}.{}.{}.{}", dst[0], dst[1], dst[2], dst[3]);
+                    let entry = NetworkAuditEntry {
+                        timestamp_ms: now_ms(),
+                        action: AuditAction::BlockedL3,
+                        dst_ip: Some(ip_s.clone()),
+                        host: None,
+                        method: None,
+                        path: None,
+                        status_code: None,
+                        credential_env: None,
+                        detail: "dropped by fail-closed host L3 firewall".into(),
+                    };
                     if let Ok(mut a) = audit.lock() {
-                        a.blocked_l3_ips.insert(ip_s.clone());
-                        a.events.push(NetworkAuditEntry {
-                            timestamp_ms: now_ms(),
-                            action: AuditAction::BlockedL3,
-                            dst_ip: Some(ip_s),
-                            host: None,
-                            method: None,
-                            path: None,
-                            status_code: None,
-                            credential_env: None,
-                            detail: "dropped by fail-closed host L3 firewall".into(),
-                        });
+                        a.blocked_l3_ips.insert(ip_s);
+                        a.events.push(entry.clone());
+                    }
+                    if let Some(ref hook) = config.on_audit_event {
+                        (hook.0)(&entry);
                     }
                 }
                 return false;

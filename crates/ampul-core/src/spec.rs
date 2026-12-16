@@ -103,6 +103,10 @@ pub struct SandboxSpec {
     pub cmd: Option<Vec<String>>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Non-secret host JSON metadata injected into guest env (e.g. non-secret workspace/account UUIDs).
+    /// NEVER use for bearer tokens or API keys — put all secrets in `credentials`.
+    #[serde(default)]
+    pub env_from_host_json: BTreeMap<String, HostJsonEnvSource>,
     #[serde(default)]
     pub resources: ResourceSpec,
     #[serde(default)]
@@ -111,6 +115,8 @@ pub struct SandboxSpec {
     pub credentials: Vec<CredentialBinding>,
     #[serde(default)]
     pub mounts: Vec<MountSpec>,
+    #[serde(default)]
+    pub guest_files: Vec<GuestFileSpec>,
     #[serde(default)]
     pub ports: Vec<PortSpec>,
     #[serde(default)]
@@ -171,6 +177,9 @@ pub struct NetworkSpec {
     pub allow: Vec<EgressAllowRule>,
     #[serde(default)]
     pub block_private_ips: Option<bool>,
+    /// Upstream read/stream idle timeout in seconds for proxy mode (default 300s for LLM SSE/WSS streams).
+    #[serde(default)]
+    pub io_timeout_secs: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,15 +342,82 @@ impl EgressAllowRule {
     }
 }
 
-/// Zero-exposure credential binding: guest only sees a random placeholder token in `env`,
-/// while host proxy swaps placeholder -> real host env secret ONLY for matching allowlist rules.
+fn default_true() -> bool {
+    true
+}
+
+/// Non-secret host JSON file value injected directly into guest env (for routing IDs like
+/// workspace/account UUIDs that responses echo back and must NOT be redacted).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostJsonEnvSource {
+    /// Host path to JSON file (supports leading `~/` expansion).
+    pub path: String,
+    /// RFC 6901 JSON pointer to a non-secret string field (e.g. `/tokens/account_id`).
+    pub pointer: String,
+}
+
+/// Host JSON file credential source (e.g. `~/.codex/auth.json` + `/tokens/access_token`)
+/// enabling live OAuth token refresh without ever exposing real tokens into guest RAM/disk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostJsonSecretSource {
+    /// Host path to JSON credential file (supports leading `~/` expansion).
+    pub path: String,
+    /// RFC 6901 JSON pointer to a string value (e.g. `/tokens/access_token`).
+    pub pointer: String,
+    /// Re-read the host JSON file on outbound proxy requests to pick up host OAuth refreshes (default true).
+    #[serde(default = "default_true")]
+    pub reload_on_request: bool,
+}
+
+/// Shape of the random secret-free placeholder exposed to guest processes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceholderFormat {
+    /// Standard random bearer/API token (`<prefix><hex>`, default `amp_tok_...`).
+    #[default]
+    Token,
+    /// Secret-free synthetic 3-part base64url JWT (`exp=2099`) for OAuth CLIs that decode JWT claims locally.
+    Jwt,
+    /// Random RFC 4122 v4 UUID placeholder for account/workspace IDs validated as UUIDs.
+    Uuid,
+}
+
+/// Declarative file materialized inside the guest strictly from safe `guest_env` / placeholder vars
+/// (physically unable to read or embed host secrets).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestFileSpec {
+    /// Absolute path inside the guest filesystem (e.g. `/home/agent/.codex/auth.json`).
+    pub path: String,
+    /// File contents supporting `${ENV_VAR}` placeholder substitution from safe guest env.
+    pub content: String,
+    /// Optional POSIX permission bits (default `0o600`).
+    #[serde(default)]
+    pub mode: Option<u32>,
+}
+
+/// Expand leading `~/` against `$HOME` on host paths.
+pub fn expand_tilde_path(raw: &str) -> std::path::PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return std::path::PathBuf::from(home).join(rest);
+        }
+    }
+    std::path::PathBuf::from(raw)
+}
+
+/// Zero-exposure credential binding: guest only sees a random placeholder token in `env` (and/or
+/// `guest_files`), while host proxy swaps placeholder -> real host secret ONLY for matching
+/// allowlist rules.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialBinding {
     /// Env var name exposed inside guest holding the placeholder (e.g. `OPENAI_API_KEY`).
     pub env: String,
-    /// Host env var name providing the real secret (defaults to `env` if omitted).
+    /// Host env var name providing the real secret (defaults to `env` if neither this nor `from_host_json_file` is set).
     #[serde(default)]
     pub from_host_env: Option<String>,
+    /// Optional host JSON file + RFC 6901 pointer providing a dynamically refreshed secret (e.g. OAuth access token).
+    #[serde(default)]
+    pub from_host_json_file: Option<HostJsonSecretSource>,
     /// Allowed target hosts (exact or `*.domain`) that may receive the real secret.
     pub hosts: Vec<String>,
     /// Optional path allowlist (defaults to `["/*"]`).
@@ -353,6 +429,9 @@ pub struct CredentialBinding {
     /// Optional explicit placeholder prefix (defaults to `amp_tok_`).
     #[serde(default)]
     pub placeholder_prefix: Option<String>,
+    /// Format of the random placeholder injected into guest env/files (`token`, `jwt`, or `uuid`).
+    #[serde(default)]
+    pub placeholder_format: PlaceholderFormat,
 }
 
 impl CredentialBinding {
@@ -455,9 +534,13 @@ pub struct MixinSpec {
     #[serde(default)]
     pub env: BTreeMap<String, String>,
     #[serde(default)]
+    pub env_from_host_json: BTreeMap<String, HostJsonEnvSource>,
+    #[serde(default)]
     pub allow: Vec<EgressAllowRule>,
     #[serde(default)]
     pub credentials: Vec<CredentialBinding>,
+    #[serde(default)]
+    pub guest_files: Vec<GuestFileSpec>,
     #[serde(default)]
     pub ports: Vec<PortSpec>,
     #[serde(default)]
@@ -496,8 +579,14 @@ impl SandboxSpec {
         for (k, v) in &mixin.env {
             self.env.entry(k.clone()).or_insert_with(|| v.clone());
         }
+        for (k, v) in &mixin.env_from_host_json {
+            self.env_from_host_json
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
+        }
         self.network.allow.extend(mixin.allow.iter().cloned());
         self.credentials.extend(mixin.credentials.iter().cloned());
+        self.guest_files.extend(mixin.guest_files.iter().cloned());
         self.ports.extend(mixin.ports.iter().cloned());
         self.setup.extend(mixin.setup.iter().cloned());
     }
@@ -533,8 +622,54 @@ impl SandboxSpec {
                 )));
             }
         }
+        if let Some(t) = self.network.io_timeout_secs {
+            if t == 0 || t > 3600 {
+                return Err(Error::InvalidPolicy(format!(
+                    "network.io_timeout_secs must be 1..=3600, got {t}"
+                )));
+            }
+        }
+        for gf in &self.guest_files {
+            if !gf.path.starts_with('/')
+                || gf.path.contains('\0')
+                || gf.path.split('/').any(|seg| seg == "..")
+            {
+                return Err(Error::InvalidPolicy(format!(
+                    "guest_files path must be a normalized absolute guest path, got '{}'",
+                    gf.path
+                )));
+            }
+        }
+        for (k, src) in &self.env_from_host_json {
+            SecretName::parse(k)?;
+            if src.path.trim().is_empty() || !src.pointer.starts_with('/') {
+                return Err(Error::InvalidPolicy(format!(
+                    "env_from_host_json '{k}' requires non-empty path and RFC 6901 pointer starting with '/'"
+                )));
+            }
+        }
         for cred in &self.credentials {
             SecretName::parse(&cred.env)?;
+            if self.env_from_host_json.contains_key(&cred.env) {
+                return Err(Error::InvalidPolicy(format!(
+                    "credential '{}' conflicts with env_from_host_json key",
+                    cred.env
+                )));
+            }
+            if cred.from_host_env.is_some() && cred.from_host_json_file.is_some() {
+                return Err(Error::InvalidPolicy(format!(
+                    "credential '{}' cannot set both from_host_env and from_host_json_file",
+                    cred.env
+                )));
+            }
+            if let Some(ref jf) = cred.from_host_json_file {
+                if jf.path.trim().is_empty() || !jf.pointer.starts_with('/') {
+                    return Err(Error::InvalidPolicy(format!(
+                        "credential '{}' from_host_json_file requires non-empty path and RFC 6901 pointer starting with '/'",
+                        cred.env
+                    )));
+                }
+            }
             if cred.hosts.is_empty() {
                 return Err(Error::InvalidPolicy(format!(
                     "credential '{}' must declare at least one allowed host (Zero-Exposure invariant)",

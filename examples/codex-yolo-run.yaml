@@ -1,0 +1,92 @@
+# Zero-Exposure Mode-B spec for running Codex CLI (`--dangerously-bypass-approvals-and-sandbox`)
+# inside an isolated ampul MicroVM using your existing host `~/.codex/auth.json` ChatGPT OAuth login.
+#
+# Security guarantees:
+# - ZERO bytes of host `access_token`, `id_token`, or `refresh_token` ever enter guest RAM or ext4 disk.
+# - Guest `/home/agent/.codex/auth.json` contains ONLY secret-free synthetic `exp=2099` JWT placeholders.
+# - Host `ampul-netproxy` dynamically reloads `~/.codex/auth.json` on every outbound request and swaps
+#   placeholders strictly on allowlisted HTTPS/WebSocket (`wss://`) calls to `chatgpt.com`/`api.openai.com`.
+# - Host `.env`, `~/.ssh`, `~/.aws`, and symlink bypasses are excluded from `-v ./repo:/work`.
+# - Note: if your host routes traffic via a local fake-IP TUN proxy (`198.18.0.0/15`), set
+#   `block_private_ips: false` under `network:`.
+#
+# Usage:
+#   ampul run --spec examples/codex-yolo-run.yaml --persist-disk -v ./my-repo:/work -- \
+#     codex exec --dangerously-bypass-approvals-and-sandbox --skip-git-repo-check --ephemeral --json \
+#     -C /work "Fix the failing tests and verify"
+
+version: "2"
+name: codex-yolo-runtime
+image: codex-yolo:v1
+workdir: /work
+
+env:
+  HOME: /home/agent
+  CODEX_HOME: /home/agent/.codex
+  RUST_LOG: warn
+
+# Non-secret workspace routing UUID (echoed by /wham/accounts/check; NOT a bearer credential).
+env_from_host_json:
+  AMPUL_CODEX_ACCOUNT_ID:
+    path: "~/.codex/auth.json"
+    pointer: "/tokens/account_id"
+
+resources:
+  vcpus: 4
+  ram_mib: 1024
+  disk_mib: 1024
+  default_timeout_ms: 300000
+
+network:
+  mode: proxy
+  io_timeout_secs: 300
+  allow:
+    - host: chatgpt.com
+      paths: ["/backend-api/*"]
+      methods: ["GET", "POST"]
+    - host: api.openai.com
+      paths: ["/v1/*"]
+      methods: ["GET", "POST"]
+
+credentials:
+  - env: AMPUL_CODEX_ACCESS_TOKEN
+    from_host_json_file:
+      path: "~/.codex/auth.json"
+      pointer: "/tokens/access_token"
+      reload_on_request: true
+    placeholder_format: jwt
+    hosts: ["chatgpt.com", "api.openai.com"]
+    paths: ["/backend-api/*", "/v1/*"]
+    methods: ["GET", "POST"]
+  - env: AMPUL_CODEX_ID_TOKEN
+    from_host_json_file:
+      path: "~/.codex/auth.json"
+      pointer: "/tokens/id_token"
+      reload_on_request: true
+    placeholder_format: jwt
+    hosts: ["chatgpt.com", "api.openai.com"]
+    paths: ["/backend-api/*", "/v1/*"]
+    methods: ["GET", "POST"]
+
+guest_files:
+  - path: /home/agent/.codex/auth.json
+    mode: 384
+    content: |
+      {
+        "auth_mode": "chatgpt",
+        "OPENAI_API_KEY": null,
+        "tokens": {
+          "id_token": "${AMPUL_CODEX_ID_TOKEN}",
+          "access_token": "${AMPUL_CODEX_ACCESS_TOKEN}",
+          "refresh_token": "amp_no_refresh_inside_sandbox",
+          "account_id": "${AMPUL_CODEX_ACCOUNT_ID}"
+        },
+        "last_refresh": "2026-12-16T08:00:00Z"
+      }
+  - path: /home/agent/.codex/config.toml
+    mode: 384
+    content: |
+      model_provider = "openai"
+      model_reasoning_effort = "medium"
+      approval_policy = "never"
+      sandbox_mode = "danger-full-access"

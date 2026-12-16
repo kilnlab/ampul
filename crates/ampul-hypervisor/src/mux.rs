@@ -372,7 +372,12 @@ impl VsockMuxClient {
         req: &ExecRequest,
         on_chunk: Option<ChunkCallback>,
     ) -> Result<ExecOutcome> {
-        let (_id, rx) = self.start_exec(req, on_chunk)?;
+        let (id, rx) = self.start_exec(req, on_chunk)?;
+        if req.pty.is_none() {
+            // Non-interactive commands receive immediate stdin EOF so CLIs like `codex exec`,
+            // `claude -p`, `cat`, or `jq` never stall waiting for optional piped input.
+            let _ = self.send_stdin(id, &[], true);
+        }
         let wait_limit = req
             .timeout_ms
             .map(|ms| Duration::from_millis(ms.saturating_add(5_000)))
@@ -390,6 +395,9 @@ impl VsockMuxClient {
         cancel: &AtomicBool,
     ) -> Result<ExecOutcome> {
         let (id, rx) = self.start_exec(req, on_chunk)?;
+        if req.pty.is_none() {
+            let _ = self.send_stdin(id, &[], true);
+        }
         let wait_limit = req
             .timeout_ms
             .map(|ms| Duration::from_millis(ms.saturating_add(5_000)))

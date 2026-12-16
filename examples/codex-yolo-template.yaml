@@ -1,0 +1,36 @@
+# Declarative ampul v2 template spec for running OpenAI Codex CLI natively inside
+# a hardware-isolated MicroVM (Apple Silicon Virtualization.framework / Linux KVM).
+#
+# 1. Extract the official static musl Linux binary (`codex` + `codex-code-mode-host`)
+#    from `@openai/codex@<ver>-linux-arm64` (or `linux-x64`) into `./codex-stage/`.
+# 2. Build the reusable template once:
+#      ampul template build --spec examples/codex-yolo-template.yaml --allow-root-setup
+# 3. Run Codex in true Zero-Exposure YOLO mode with `examples/codex-yolo-run.yaml`.
+
+version: "2"
+name: codex-yolo:v1
+image: python:3.12-alpine
+workdir: /work
+
+resources:
+  vcpus: 4
+  ram_mib: 1024
+  disk_mib: 1024
+
+network:
+  mode: proxy
+  allow:
+    - host: "*.alpinelinux.org"
+      paths: ["/*"]
+      methods: ["GET", "HEAD"]
+
+mounts:
+  - host: ./codex-stage
+    guest: /opt/codex-bin
+    mode: cow_sync
+
+setup:
+  - "apk add --no-cache git bash ripgrep ca-certificates"
+  - "mv /opt/codex-bin/codex /opt/codex-bin/codex-code-mode-host /usr/local/bin/ && chmod 0755 /usr/local/bin/codex /usr/local/bin/codex-code-mode-host && rm -rf /opt/codex-bin"
+  - "mkdir -p /home/agent/.codex /work && chown -R 1000:1000 /home/agent /work"
+  - "codex --version"

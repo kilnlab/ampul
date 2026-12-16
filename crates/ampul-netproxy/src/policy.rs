@@ -2,11 +2,12 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use ampul_core::error::{Error, Result};
-use ampul_core::spec::{NetworkMode, SandboxSpec};
+use ampul_core::spec::{NetworkMode, PlaceholderFormat, SandboxSpec, expand_tilde_path};
 use ampul_core::types::{SecretName, SecretValue, hex_encode};
+use base64::Engine as _;
 use ring::rand::{SecureRandom, SystemRandom};
 
-use crate::{NetProxyConfig, ResolvedCredential};
+use crate::{CredentialReloadSource, NetProxyConfig, ResolvedCredential, read_host_json_secret};
 
 /// Guest filesystem path where the sandbox's ephemeral proxy CA certificate PEM is mounted.
 pub const GUEST_PROXY_CA_PATH: &str = "/etc/ssl/certs/ampul-proxy-ca.pem";
@@ -43,27 +44,51 @@ impl PreparedNetworkPolicy {
         let mut proxy_config = NetProxyConfig {
             mode: spec.network.mode,
             block_private_ips: spec.network.block_private_ips.unwrap_or(true),
+            io_timeout_secs: spec.network.io_timeout_secs.unwrap_or(300),
             allow_rules: spec.network.allow.clone(),
             ..NetProxyConfig::default()
         };
 
         let mut env_map: BTreeMap<String, String> = spec.env.clone();
+        for (k, src) in &spec.env_from_host_json {
+            let path = expand_tilde_path(&src.path);
+            let val = read_host_json_secret(&path, &src.pointer)?;
+            env_map.insert(k.clone(), val);
+        }
         let mut placeholders = BTreeMap::new();
         let mut host_secrets = BTreeMap::new();
 
         for binding in &spec.credentials {
             let secret_name = SecretName::parse(&binding.env)?;
-            let host_env_name = binding.host_env_name();
-            let real_raw = secret_lookup(host_env_name)
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| Error::MissingSecret(host_env_name.to_string()))?;
+            let (real_raw, reload_source) = if let Some(ref jf) = binding.from_host_json_file {
+                let path = expand_tilde_path(&jf.path);
+                let val = read_host_json_secret(&path, &jf.pointer)?;
+                (
+                    val,
+                    CredentialReloadSource::HostJsonFile {
+                        path,
+                        pointer: jf.pointer.clone(),
+                        reload_on_request: jf.reload_on_request,
+                    },
+                )
+            } else {
+                let host_env_name = binding.host_env_name();
+                let val = secret_lookup(host_env_name)
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| Error::MissingSecret(host_env_name.to_string()))?;
+                (val, CredentialReloadSource::Static)
+            };
 
             let prefix = binding
                 .placeholder_prefix
                 .as_deref()
                 .filter(|p| !p.is_empty())
                 .unwrap_or("amp_tok_");
-            let placeholder = generate_placeholder(&rng, prefix)?;
+            let placeholder = match binding.placeholder_format {
+                PlaceholderFormat::Token => generate_placeholder(&rng, prefix)?,
+                PlaceholderFormat::Jwt => generate_jwt_placeholder(&rng, prefix)?,
+                PlaceholderFormat::Uuid => generate_uuid_placeholder(&rng)?,
+            };
             if placeholder == real_raw {
                 return Err(Error::NetProxy(
                     "generated placeholder unexpectedly collided with real secret".into(),
@@ -77,6 +102,7 @@ impl PreparedNetworkPolicy {
                 binding: binding.clone(),
                 placeholder,
                 real_secret: SecretValue::new(real_raw),
+                reload_source,
             });
         }
 
@@ -143,4 +169,31 @@ fn generate_placeholder(rng: &SystemRandom, prefix: &str) -> Result<String> {
     rng.fill(&mut bytes)
         .map_err(|_| Error::NetProxy("CSPRNG failed generating credential placeholder".into()))?;
     Ok(format!("{prefix}{}", hex_encode(&bytes)))
+}
+
+fn generate_jwt_placeholder(rng: &SystemRandom, prefix: &str) -> Result<String> {
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let header = b64.encode(br#"{"alg":"RS256","typ":"JWT","kid":"ampul-sandbox"}"#);
+    let payload = b64.encode(
+        br#"{"sub":"ampul-sandbox","iss":"https://auth.openai.com","aud":["https://api.openai.com/v1"],"email":"sandbox@ampul.local","email_verified":true,"iat":1700000000,"exp":4102444800,"https://api.openai.com/auth":{"chatgpt_plan_type":"pro","chatgpt_account_id":"00000000-0000-4000-8000-000000000001","chatgpt_user_id":"user-ampul-sandbox"}}"#,
+    );
+    let sig = generate_placeholder(rng, prefix)?;
+    Ok(format!("{header}.{payload}.{sig}"))
+}
+
+fn generate_uuid_placeholder(rng: &SystemRandom) -> Result<String> {
+    let mut b = [0u8; 16];
+    rng.fill(&mut b)
+        .map_err(|_| Error::NetProxy("CSPRNG failed generating UUID placeholder".into()))?;
+    // RFC 4122 version 4, variant 1.
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3],
+        b[4], b[5],
+        b[6], b[7],
+        b[8], b[9],
+        b[10], b[11], b[12], b[13], b[14], b[15]
+    ))
 }

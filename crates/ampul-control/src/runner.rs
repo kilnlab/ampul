@@ -19,6 +19,7 @@ use ampul_image::store::CachedImage;
 use ampul_netproxy::{NetworkAuditEntry, PreparedNetworkPolicy};
 use serde::{Deserialize, Serialize};
 
+use crate::events::{ActiveSessionRecord, SessionRegistryGuard, materialize_guest_files};
 use crate::mount::{MountSyncReport, sync_mounts_into_vm};
 use crate::portfwd::{ActivePortForward, PortForwardGuard, merge_port_specs};
 use crate::pty::exec_interactive;
@@ -408,13 +409,33 @@ pub fn run_sandbox(opts: &RunOptions) -> Result<RunAuditBill> {
         .unwrap_or(&[]);
     let guest_env = merge_guest_env(oci_cfg.as_ref(), policy_env, &opts.env, &host_secrets)?;
 
-    let net_proxy_cfg = policy_opt
+    let mut net_proxy_cfg = policy_opt
         .as_ref()
         .map(|p| p.proxy_config.clone())
         .unwrap_or_else(|| ampul_netproxy::NetProxyConfig {
             mode: NetworkMode::None,
             ..Default::default()
         });
+
+    let registry_guard = SessionRegistryGuard::register(ActiveSessionRecord {
+        session_id: run_id.clone(),
+        pid: std::process::id(),
+        kind: "run".into(),
+        image: opts
+            .image
+            .clone()
+            .or_else(|| spec_opt.as_ref().map(|s| s.image.clone())),
+        spec_path: opts.spec_path.as_ref().map(|p| p.display().to_string()),
+        workdir: workdir.clone(),
+        vcpus,
+        ram_mib,
+        network_mode: net_proxy_cfg.mode,
+        started_at_ms: now_ms(),
+        events_path: String::new(),
+    });
+    if let Some(ref g) = registry_guard {
+        net_proxy_cfg.on_audit_event = Some(g.audit_hook());
+    }
 
     let effective_mounts = combine_mounts(opts.spec_path.as_deref(), spec_opt.as_ref(), &opts.mounts);
     let effective_ports = merge_port_specs(
@@ -461,6 +482,15 @@ pub fn run_sandbox(opts: &RunOptions) -> Result<RunAuditBill> {
     } else {
         None
     };
+
+    if let Some(ref spec) = spec_opt {
+        if !spec.guest_files.is_empty() {
+            if let Err(e) = materialize_guest_files(&mux, &spec.guest_files, &guest_env, uid, gid) {
+                vm.shutdown();
+                return Err(e);
+            }
+        }
+    }
 
     let mut port_guard = match PortForwardGuard::start(Arc::clone(&mux), &effective_ports) {
         Ok(g) => g,
@@ -512,6 +542,10 @@ pub fn run_sandbox(opts: &RunOptions) -> Result<RunAuditBill> {
     vm.shutdown();
 
     let outcome = exec_res.map_err(|e| scrub_error(e, &host_secrets))?;
+    if let Some(ref g) = registry_guard {
+        g.record_exec_finished(outcome.exit_code, exec_ms);
+    }
+    drop(registry_guard);
 
     if let Some((mut store, br_name)) = workspace_store {
         let _ = store.record_turn_dirty(&br_name, outcome.fs_dirty, outcome.dirty_gen);
