@@ -497,6 +497,7 @@ impl WarmSandboxSession {
             dry_run,
             delete_missing,
             allow_git_control,
+            include_ignored: false,
         })
     }
 

@@ -590,8 +590,62 @@ impl VsockMuxClient {
         if let Some(rx) = rx_ca {
             rx.recv_timeout(Duration::from_secs(10))
                 .map_err(|_| Error::Timeout(10_000))??;
+            if let Some((_, pem)) = ca_path_and_pem {
+                self.merge_ca_into_system_bundles(pem);
+            }
         }
         Ok(())
+    }
+
+    /// Write the ephemeral proxy CA to `ca_path` AND idempotently merge it into any existing
+    /// Linux system CA trust bundles (`/etc/ssl/certs/ca-certificates.crt`, `/etc/ssl/cert.pem`,
+    /// `/etc/pki/tls/certs/ca-bundle.crt`) so Go/Java/git/apk/curl trust the MITM CA even when
+    /// they ignore `SSL_CERT_FILE`. Pure vsock I/O (~1-2 ms, zero shell dependency).
+    pub fn install_proxy_ca_system_wide(&self, ca_path: &str, ca_pem: &str) -> Result<()> {
+        self.write_file(ca_path, 0o644, 0, 0, ca_pem.as_bytes(), None)?;
+        self.merge_ca_into_system_bundles(ca_pem);
+        Ok(())
+    }
+
+    fn merge_ca_into_system_bundles(&self, ca_pem: &str) {
+        const BEGIN_MARK: &str = "# ampul-ephemeral-ca-begin\n";
+        const END_MARK: &str = "# ampul-ephemeral-ca-end\n";
+        const SYSTEM_BUNDLES: &[&str] = &[
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/ssl/cert.pem",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+        ];
+
+        let block = format!(
+            "\n{BEGIN_MARK}{}\n{END_MARK}",
+            ca_pem.trim()
+        );
+        for bundle in SYSTEM_BUNDLES {
+            let Ok(raw) = self.read_file(bundle) else {
+                continue;
+            };
+            // Skip if symlinked bundle already reflects our exact ephemeral CA block.
+            let text = String::from_utf8_lossy(&raw);
+            if text.contains(ca_pem.trim()) {
+                continue;
+            }
+            // Strip any previous ephemeral CA block (e.g. from an earlier Live-RAM snapshot).
+            let cleaned = if let (Some(start), Some(end_rel)) =
+                (text.find(BEGIN_MARK), text.find(END_MARK))
+            {
+                if end_rel > start {
+                    let end = end_rel + END_MARK.len();
+                    format!("{}{}", &text[..start], &text[end..])
+                } else {
+                    text.into_owned()
+                }
+            } else {
+                text.into_owned()
+            };
+            let mut merged = cleaned;
+            merged.push_str(&block);
+            let _ = self.write_file(bundle, 0o644, 0, 0, merged.as_bytes(), None);
+        }
     }
 
     pub fn prepare_snapshot(&self) -> Result<()> {

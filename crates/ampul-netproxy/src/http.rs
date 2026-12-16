@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ampul_core::types::{SecretName, SecretValue, StreamingScrubber, scrub_secrets_counted};
+use base64::Engine as _;
 use flate2::read::GzDecoder;
 use rustls::pki_types::{CertificateDer, ServerName};
 
@@ -18,6 +19,7 @@ const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_KEEPALIVE_REQUESTS: usize = 64;
 
 pub(crate) trait ProxySocket: Read + Write {
     fn raw_fd(&self) -> c_int;
@@ -87,7 +89,7 @@ pub(crate) fn handle_proxy_connection(mut stream: UnixStream, state: Arc<ProxySh
     if req.method.eq_ignore_ascii_case("CONNECT") {
         handle_connect_tunnel(stream, req, state);
     } else {
-        handle_single_http_request(&mut stream, req, &state, None);
+        let _ = handle_single_http_request(&mut stream, req, &state, None, false);
     }
 }
 
@@ -156,19 +158,33 @@ fn handle_connect_tunnel(mut stream: UnixStream, req: ParsedHttpRequest, state: 
     };
     let mut tls_stream = rustls::StreamOwned::new(tls_conn, stream);
 
-    let inner_req = match read_http_request(&mut tls_stream) {
-        Ok(Some(r)) => r,
-        Ok(None) => return,
-        Err(msg) => {
-            // If peer closed right after CONNECT (e.g. non-TLS probe) ignore cleanly.
-            if !msg.contains("eof") && !msg.contains("UnexpectedEof") {
-                let _ = write_error_response(&mut tls_stream, 400, "Bad Request", &msg);
+    // Support persistent HTTP/1.1 Keep-Alive over a single CONNECT TLS tunnel so clients
+    // (`reqwest`, `npm`, `cargo`, `codex`) avoid paying a fresh TLS handshake per request.
+    for _ in 0..MAX_KEEPALIVE_REQUESTS {
+        let inner_req = match read_http_request(&mut tls_stream) {
+            Ok(Some(r)) => r,
+            Ok(None) => break,
+            Err(msg) => {
+                // If peer closed cleanly or without TLS close_notify, exit quietly.
+                if !msg.contains("eof") && !msg.contains("UnexpectedEof") {
+                    let _ = write_error_response(&mut tls_stream, 400, "Bad Request", &msg);
+                }
+                break;
             }
-            return;
+        };
+        let client_wants_close = header_value(&inner_req.headers, "connection")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+        let keep_alive = handle_single_http_request(
+            &mut tls_stream,
+            inner_req,
+            &state,
+            Some((&host, port)),
+            !client_wants_close,
+        );
+        if !keep_alive {
+            break;
         }
-    };
-
-    handle_single_http_request(&mut tls_stream, inner_req, &state, Some((&host, port)));
+    }
 }
 
 fn handle_single_http_request<S: ProxySocket>(
@@ -176,7 +192,8 @@ fn handle_single_http_request<S: ProxySocket>(
     mut req: ParsedHttpRequest,
     state: &ProxySharedState,
     tls_tunnel_authority: Option<(&str, u16)>,
-) {
+    allow_keep_alive: bool,
+) -> bool {
     let (host, port, origin_path) = match resolve_request_target(&req, tls_tunnel_authority) {
         Ok(v) => v,
         Err((code, reason, detail)) => {
@@ -185,7 +202,7 @@ fn handle_single_http_request<S: ProxySocket>(
                 record_blocked_l7(state, h, &req.method, &req.target, &detail);
             }
             let _ = write_error_response(stream, code, reason, &detail);
-            return;
+            return false;
         }
     };
 
@@ -209,7 +226,7 @@ fn handle_single_http_request<S: ProxySocket>(
             "Forbidden",
             "blocked by ampul zero-exposure policy (Host/Path/Method denied)",
         );
-        return;
+        return false;
     }
 
     // Zero-Exposure placeholder -> real secret outbound replacement (with dynamic host JSON reload).
@@ -255,7 +272,7 @@ fn handle_single_http_request<S: ProxySocket>(
                 "Forbidden",
                 "blocked by ampul zero-exposure policy (credential scope denied)",
             );
-            return;
+            return false;
         }
 
         let current_secret = cred.resolve_current_secret();
@@ -303,7 +320,7 @@ fn handle_single_http_request<S: ProxySocket>(
         .unwrap_or_default();
 
     let use_tls_upstream = tls_tunnel_authority.is_some();
-    let (status_code, redactions) = match forward_to_upstream(
+    let (status_code, redactions, keep_alive_ok) = match forward_to_upstream(
         stream,
         &host,
         port,
@@ -313,6 +330,7 @@ fn handle_single_http_request<S: ProxySocket>(
         &req.body,
         use_tls_upstream,
         is_ws_upgrade,
+        allow_keep_alive,
         &state.config,
         &secrets_snapshot,
     ) {
@@ -322,7 +340,7 @@ fn handle_single_http_request<S: ProxySocket>(
                 record_blocked_l7(state, &host, &req.method, &origin_path, &detail);
             }
             let _ = write_error_response(stream, code, reason, &detail);
-            return;
+            return false;
         }
     };
 
@@ -371,6 +389,7 @@ fn handle_single_http_request<S: ProxySocket>(
     if let Some(ref hook) = state.config.on_audit_event {
         (hook.0)(&entry);
     }
+    keep_alive_ok
 }
 
 fn is_websocket_upgrade_request(method: &str, headers: &[(String, String)]) -> bool {
@@ -386,6 +405,147 @@ fn is_websocket_upgrade_request(method: &str, headers: &[(String, String)]) -> b
     has_ws_upgrade && has_conn_upgrade
 }
 
+#[derive(Clone, Debug)]
+struct HostUpstreamProxy {
+    host: String,
+    port: u16,
+    basic_auth_header: Option<String>,
+}
+
+fn resolve_host_upstream_proxy(target_host: &str, use_tls: bool) -> Option<HostUpstreamProxy> {
+    if host_matches_no_proxy(target_host) {
+        return None;
+    }
+    let vars: &[&str] = if use_tls {
+        &["AMPUL_UPSTREAM_PROXY", "HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"]
+    } else {
+        &["AMPUL_UPSTREAM_PROXY", "HTTP_PROXY", "http_proxy"]
+    };
+    for key in vars {
+        if let Ok(raw) = std::env::var(key) {
+            if let Some(parsed) = parse_http_proxy_url(&raw) {
+                return Some(parsed);
+            }
+        }
+    }
+    None
+}
+
+fn host_matches_no_proxy(host: &str) -> bool {
+    let raw = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let h = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    for part in raw.split(',') {
+        let p = part.trim().trim_end_matches('.').to_ascii_lowercase();
+        if p.is_empty() {
+            continue;
+        }
+        if p == "*" {
+            return true;
+        }
+        let pat = p.strip_prefix('.').unwrap_or(&p);
+        if h == pat || (h.ends_with(pat) && h.as_bytes().get(h.len() - pat.len() - 1) == Some(&b'.')) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_http_proxy_url(raw: &str) -> Option<HostUpstreamProxy> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let rest = s
+        .strip_prefix("http://")
+        .or_else(|| s.strip_prefix("HTTP://"))
+        .unwrap_or(s);
+    // Reject non-HTTP proxy schemes like socks5:// cleanly (let direct/TUN handle if unsupported).
+    if rest.contains("://") {
+        return None;
+    }
+    let authority = rest.split('/').next().unwrap_or(rest);
+    let (auth_part, host_port) = match authority.rsplit_once('@') {
+        Some((a, hp)) => (Some(a), hp),
+        None => (None, authority),
+    };
+    let (host, port) = parse_authority(host_port, 8080)?;
+    let basic_auth_header = auth_part.map(|cred| {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(cred.as_bytes());
+        format!("Basic {b64}")
+    });
+    Some(HostUpstreamProxy {
+        host,
+        port,
+        basic_auth_header,
+    })
+}
+
+fn open_host_proxy_connect_tunnel(
+    proxy: &HostUpstreamProxy,
+    target_host: &str,
+    target_port: u16,
+    io_timeout: Duration,
+) -> std::result::Result<TcpStream, (u16, &'static str, String)> {
+    let addr = (proxy.host.as_str(), proxy.port)
+        .to_socket_addrs()
+        .map_err(|e| (502, "Bad Gateway", format!("host proxy DNS failed: {e}")))?
+        .next()
+        .ok_or_else(|| (502, "Bad Gateway", "host proxy resolved to no address".into()))?;
+    let mut tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+        .map_err(|e| (502, "Bad Gateway", format!("host proxy connect failed: {e}")))?;
+    let _ = tcp.set_read_timeout(Some(io_timeout));
+    let _ = tcp.set_write_timeout(Some(io_timeout));
+
+    let mut req = format!(
+        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\n"
+    );
+    if let Some(ref auth) = proxy.basic_auth_header {
+        req.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
+    }
+    req.push_str("\r\n");
+    tcp.write_all(req.as_bytes())
+        .and_then(|()| tcp.flush())
+        .map_err(|e| (502, "Bad Gateway", format!("host proxy CONNECT write failed: {e}")))?;
+
+    let mut resp = Vec::new();
+    let mut b = [0u8; 1024];
+    while find_header_end(&resp).is_none() {
+        let n = tcp
+            .read(&mut b)
+            .map_err(|e| (502, "Bad Gateway", format!("host proxy CONNECT read failed: {e}")))?;
+        if n == 0 {
+            return Err((502, "Bad Gateway", "host proxy closed before CONNECT reply".into()));
+        }
+        resp.extend_from_slice(&b[..n]);
+        if resp.len() > 16 * 1024 {
+            return Err((502, "Bad Gateway", "host proxy CONNECT header too large".into()));
+        }
+    }
+    let status_line = String::from_utf8_lossy(&resp)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if code != 200 {
+        return Err((
+            502,
+            "Bad Gateway",
+            format!("host upstream proxy rejected CONNECT ({status_line})"),
+        ));
+    }
+    Ok(tcp)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn forward_to_upstream<C: ProxySocket>(
     client: &mut C,
@@ -397,10 +557,13 @@ fn forward_to_upstream<C: ProxySocket>(
     body: &[u8],
     use_tls: bool,
     is_ws_upgrade: bool,
+    allow_keep_alive: bool,
     config: &NetProxyConfig,
     host_secrets: &BTreeMap<SecretName, SecretValue>,
-) -> std::result::Result<(u16, usize), (u16, &'static str, String)> {
-    let (dial_addr, upstream_tls_mode) = if let Some((ov_ip, ov_port)) =
+) -> std::result::Result<(u16, usize, bool), (u16, &'static str, String)> {
+    let io_timeout = Duration::from_secs(config.io_timeout_secs.max(1));
+
+    let (tcp, upstream_tls_mode, plain_proxy_target) = if let Some((ov_ip, ov_port)) =
         config.local_upstream_overrides.get(host)
     {
         let addr = format!("{ov_ip}:{ov_port}")
@@ -417,7 +580,32 @@ fn forward_to_upstream<C: ProxySocket>(
         } else {
             UpstreamTls::Plain
         };
-        (addr, tls_mode)
+        let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+            .map_err(|e| (502, "Bad Gateway", format!("upstream connect failed: {e}")))?;
+        let _ = tcp.set_read_timeout(Some(io_timeout));
+        let _ = tcp.set_write_timeout(Some(io_timeout));
+        (tcp, tls_mode, None)
+    } else if let Some(host_proxy) = resolve_host_upstream_proxy(host, use_tls) {
+        if use_tls {
+            let tcp = open_host_proxy_connect_tunnel(&host_proxy, host, port, io_timeout)?;
+            (tcp, UpstreamTls::WebPkiRoots, None)
+        } else {
+            let addr = (host_proxy.host.as_str(), host_proxy.port)
+                .to_socket_addrs()
+                .map_err(|e| (502, "Bad Gateway", format!("host proxy DNS failed: {e}")))?
+                .next()
+                .ok_or_else(|| (502, "Bad Gateway", "host proxy resolved to no address".into()))?;
+            let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+                .map_err(|e| (502, "Bad Gateway", format!("host proxy connect failed: {e}")))?;
+            let _ = tcp.set_read_timeout(Some(io_timeout));
+            let _ = tcp.set_write_timeout(Some(io_timeout));
+            let abs_url = if port == 80 {
+                format!("http://{host}{origin_path}")
+            } else {
+                format!("http://{host}:{port}{origin_path}")
+            };
+            (tcp, UpstreamTls::Plain, Some((abs_url, host_proxy.basic_auth_header)))
+        }
     } else {
         let addrs: Vec<SocketAddr> = (host, port)
             .to_socket_addrs()
@@ -428,7 +616,7 @@ fn forward_to_upstream<C: ProxySocket>(
         }
         if config.block_private_ips {
             for a in &addrs {
-                if is_private_or_reserved_ip(a.ip()) {
+                if is_private_or_reserved_ip(a.ip(), config.allow_tun_fake_ip) {
                     return Err((
                         403,
                         "Forbidden",
@@ -442,22 +630,30 @@ fn forward_to_upstream<C: ProxySocket>(
         } else {
             UpstreamTls::Plain
         };
-        (addrs[0], tls_mode)
+        let tcp = TcpStream::connect_timeout(&addrs[0], CONNECT_TIMEOUT)
+            .map_err(|e| (502, "Bad Gateway", format!("upstream connect failed: {e}")))?;
+        let _ = tcp.set_read_timeout(Some(io_timeout));
+        let _ = tcp.set_write_timeout(Some(io_timeout));
+        (tcp, tls_mode, None)
     };
 
-    let io_timeout = Duration::from_secs(config.io_timeout_secs.max(1));
-    let tcp = TcpStream::connect_timeout(&dial_addr, CONNECT_TIMEOUT)
-        .map_err(|e| (502, "Bad Gateway", format!("upstream connect failed: {e}")))?;
-    let _ = tcp.set_read_timeout(Some(io_timeout));
-    let _ = tcp.set_write_timeout(Some(io_timeout));
+    let mut effective_headers = headers.to_vec();
+    let effective_target = if let Some((abs_url, auth)) = plain_proxy_target {
+        if let Some(a) = auth {
+            effective_headers.push(("Proxy-Authorization".to_string(), a));
+        }
+        abs_url
+    } else {
+        origin_path.to_string()
+    };
 
     let wire_req = build_upstream_http_request(
         host,
         port,
         use_tls,
         method,
-        origin_path,
-        headers,
+        &effective_target,
+        &effective_headers,
         body,
         !host_secrets.is_empty(),
         is_ws_upgrade,
@@ -469,6 +665,7 @@ fn forward_to_upstream<C: ProxySocket>(
             client,
             &wire_req,
             is_ws_upgrade,
+            allow_keep_alive,
             io_timeout,
             host_secrets,
         ),
@@ -482,6 +679,7 @@ fn forward_to_upstream<C: ProxySocket>(
                 client,
                 &wire_req,
                 is_ws_upgrade,
+                allow_keep_alive,
                 io_timeout,
                 host_secrets,
             )
@@ -498,6 +696,7 @@ fn forward_to_upstream<C: ProxySocket>(
                 client,
                 &wire_req,
                 is_ws_upgrade,
+                allow_keep_alive,
                 io_timeout,
                 host_secrets,
             )
@@ -519,9 +718,10 @@ fn exchange_upstream_tls<C: ProxySocket>(
     client: &mut C,
     wire_req: &[u8],
     is_ws_upgrade: bool,
+    allow_keep_alive: bool,
     io_timeout: Duration,
     host_secrets: &BTreeMap<SecretName, SecretValue>,
-) -> std::result::Result<(u16, usize), (u16, &'static str, String)> {
+) -> std::result::Result<(u16, usize, bool), (u16, &'static str, String)> {
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let client_cfg = Arc::new(
@@ -541,6 +741,7 @@ fn exchange_upstream_tls<C: ProxySocket>(
         client,
         wire_req,
         is_ws_upgrade,
+        allow_keep_alive,
         io_timeout,
         host_secrets,
     )
@@ -551,9 +752,10 @@ fn exchange_upstream_stream<S: ProxySocket, C: ProxySocket>(
     client: &mut C,
     wire_req: &[u8],
     is_ws_upgrade: bool,
+    allow_keep_alive: bool,
     io_timeout: Duration,
     host_secrets: &BTreeMap<SecretName, SecretValue>,
-) -> std::result::Result<(u16, usize), (u16, &'static str, String)> {
+) -> std::result::Result<(u16, usize, bool), (u16, &'static str, String)> {
     stream
         .write_all(wire_req)
         .and_then(|()| stream.flush())
@@ -611,7 +813,7 @@ fn exchange_upstream_stream<S: ProxySocket, C: ProxySocket>(
                 let (clean_head, head_redactions) =
                     scrub_secrets_counted(&resp[..hend], host_secrets);
                 if client.write_all(&clean_head).is_err() || client.flush().is_err() {
-                    return Ok((101, head_redactions));
+                    return Ok((101, head_redactions, false));
                 }
                 let initial_ws = &resp[hend..];
                 let ws_redactions = splice_websocket_bidirectional(
@@ -621,7 +823,7 @@ fn exchange_upstream_stream<S: ProxySocket, C: ProxySocket>(
                     io_timeout,
                     host_secrets,
                 );
-                return Ok((101, head_redactions + ws_redactions));
+                return Ok((101, head_redactions + ws_redactions, false));
             }
         }
     }
@@ -636,7 +838,9 @@ fn exchange_upstream_stream<S: ProxySocket, C: ProxySocket>(
             })
         });
         if is_sse {
-            return stream_sse_response(stream, client, &resp[..hend], &resp[hend..], host_secrets);
+            let (code, red) =
+                stream_sse_response(stream, client, &resp[..hend], &resp[hend..], host_secrets)?;
+            return Ok((code, red, false));
         }
     }
 
@@ -665,10 +869,10 @@ fn exchange_upstream_stream<S: ProxySocket, C: ProxySocket>(
         }
     }
 
-    let (status_code, scrubbed_wire, redactions) = scrub_http_response(&resp, host_secrets);
-    let _ = client.write_all(&scrubbed_wire);
-    let _ = client.flush();
-    Ok((status_code, redactions))
+    let (status_code, scrubbed_wire, redactions) =
+        scrub_http_response_with_conn(&resp, host_secrets, allow_keep_alive);
+    let wrote_ok = client.write_all(&scrubbed_wire).is_ok() && client.flush().is_ok();
+    Ok((status_code, redactions, allow_keep_alive && wrote_ok))
 }
 
 /// Length-preserving secret redaction for RFC 6455 unmasked server->client WebSocket data
@@ -1006,9 +1210,18 @@ fn build_upstream_http_request(
     out
 }
 
+#[cfg(test)]
 fn scrub_http_response(
     raw: &[u8],
     host_secrets: &BTreeMap<SecretName, SecretValue>,
+) -> (u16, Vec<u8>, usize) {
+    scrub_http_response_with_conn(raw, host_secrets, false)
+}
+
+fn scrub_http_response_with_conn(
+    raw: &[u8],
+    host_secrets: &BTreeMap<SecretName, SecretValue>,
+    keep_alive: bool,
 ) -> (u16, Vec<u8>, usize) {
     let mut total_redactions = 0usize;
     let Some(hend) = find_header_end(raw) else {
@@ -1093,7 +1306,11 @@ fn scrub_http_response(
         out.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
     }
     out.extend_from_slice(format!("Content-Length: {}\r\n", scrubbed_body.len()).as_bytes());
-    out.extend_from_slice(b"Connection: close\r\n\r\n");
+    if keep_alive {
+        out.extend_from_slice(b"Connection: keep-alive\r\n\r\n");
+    } else {
+        out.extend_from_slice(b"Connection: close\r\n\r\n");
+    }
     out.extend_from_slice(&scrubbed_body);
     (status_code, out, total_redactions)
 }
@@ -1433,15 +1650,19 @@ fn dechunk_bytes(raw: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
+fn is_private_or_reserved_ip(ip: IpAddr, allow_tun_fake_ip: bool) -> bool {
     match ip {
-        IpAddr::V4(v4) => is_private_v4(v4),
-        IpAddr::V6(v6) => is_private_v6(v6),
+        IpAddr::V4(v4) => is_private_v4(v4, allow_tun_fake_ip),
+        IpAddr::V6(v6) => is_private_v6(v6, allow_tun_fake_ip),
     }
 }
 
-fn is_private_v4(ip: Ipv4Addr) -> bool {
+fn is_private_v4(ip: Ipv4Addr, allow_tun_fake_ip: bool) -> bool {
     let o = ip.octets();
+    let is_tun_fake_ip = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    if is_tun_fake_ip && allow_tun_fake_ip {
+        return false;
+    }
     ip.is_private()
         || ip.is_loopback()
         || ip.is_link_local()
@@ -1452,13 +1673,13 @@ fn is_private_v4(ip: Ipv4Addr) -> bool {
         || o[0] == 0
         || (o[0] == 100 && (o[1] & 0xC0) == 64) // CGNAT 100.64.0.0/10
         || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || is_tun_fake_ip
         || o[0] >= 240
 }
 
-fn is_private_v6(ip: Ipv6Addr) -> bool {
+fn is_private_v6(ip: Ipv6Addr, allow_tun_fake_ip: bool) -> bool {
     if let Some(v4) = ip.to_ipv4_mapped() {
-        return is_private_v4(v4);
+        return is_private_v4(v4, allow_tun_fake_ip);
     }
     let seg0 = ip.segments()[0];
     ip.is_loopback()
@@ -1722,5 +1943,112 @@ credentials:
         assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].action, AuditAction::AllowedCredentialInjected);
         assert_eq!(evs[0].status_code, Some(101));
+    }
+
+    #[test]
+    fn tun_fake_ip_allowed_while_metadata_and_loopback_stay_blocked() {
+        let tun_ip: IpAddr = "198.18.0.5".parse().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let metadata: IpAddr = "169.254.169.254".parse().unwrap();
+        let lan: IpAddr = "192.168.1.10".parse().unwrap();
+
+        assert!(!is_private_or_reserved_ip(tun_ip, true));
+        assert!(is_private_or_reserved_ip(tun_ip, false));
+        // Even with allow_tun_fake_ip=true, loopback, cloud metadata, and LAN MUST remain blocked!
+        assert!(is_private_or_reserved_ip(loopback, true));
+        assert!(is_private_or_reserved_ip(metadata, true));
+        assert!(is_private_or_reserved_ip(lan, true));
+    }
+
+    #[test]
+    fn keep_alive_connect_tunnel_serves_multiple_requests() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            for idx in 1..=2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut b = [0u8; 2048];
+                let _ = s.read(&mut b).unwrap();
+                let body = format!("reply-{idx}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let ca = Arc::new(EphemeralCa::generate().unwrap());
+        let mut cfg = NetProxyConfig {
+            mode: ampul_core::spec::NetworkMode::Proxy,
+            allow_rules: vec![ampul_core::spec::EgressAllowRule {
+                host: "ka.test.local".into(),
+                paths: vec!["/*".into()],
+                methods: vec!["GET".into()],
+                ports: vec![],
+            }],
+            io_timeout_secs: 5,
+            ..Default::default()
+        };
+        cfg.local_upstream_overrides
+            .insert("ka.test.local".into(), ("127.0.0.1".into(), port));
+
+        let shared = Arc::new(ProxySharedState {
+            config: cfg,
+            audit: Arc::new(Mutex::new(NetworkAuditSummary::default())),
+            ca: Some(Arc::clone(&ca)),
+            host_secrets: Arc::new(Mutex::new(BTreeMap::new())),
+        });
+
+        let (mut client, worker) = UnixStream::pair().unwrap();
+        let h = std::thread::spawn(move || handle_proxy_connection(worker, shared));
+
+        client
+            .write_all(b"CONNECT ka.test.local:443 HTTP/1.1\r\nHost: ka.test.local:443\r\n\r\n")
+            .unwrap();
+        let mut hdr = [0u8; 128];
+        let hn = client.read(&mut hdr).unwrap();
+        assert!(String::from_utf8_lossy(&hdr[..hn]).contains("200 Connection Established"));
+
+        // Open ONE TLS session and send TWO sequential HTTP/1.1 requests over it!
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(ca.ca_cert_der().to_vec()))
+            .unwrap();
+        #[allow(deprecated)]
+        let prov = Arc::new(rustls::crypto::ring::default_provider());
+        let ccfg = Arc::new(
+            rustls::ClientConfig::builder_with_provider(prov)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        );
+        let sn = ServerName::try_from("ka.test.local".to_string()).unwrap();
+        let conn = rustls::ClientConnection::new(ccfg, sn).unwrap();
+        let mut tls = rustls::StreamOwned::new(conn, client);
+
+        tls.write_all(b"GET /one HTTP/1.1\r\nHost: ka.test.local\r\n\r\n")
+            .unwrap();
+        tls.flush().unwrap();
+        let mut r1 = [0u8; 512];
+        let n1 = tls.read(&mut r1).unwrap();
+        let s1 = String::from_utf8_lossy(&r1[..n1]);
+        assert!(s1.contains("reply-1"), "got: {s1}");
+        assert!(s1.to_ascii_lowercase().contains("connection: keep-alive"));
+
+        tls.write_all(b"GET /two HTTP/1.1\r\nHost: ka.test.local\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        tls.flush().unwrap();
+        let mut r2 = [0u8; 512];
+        let n2 = tls.read(&mut r2).unwrap();
+        let s2 = String::from_utf8_lossy(&r2[..n2]);
+        assert!(s2.contains("reply-2"), "got: {s2}");
+
+        drop(tls);
+        h.join().unwrap();
+        srv.join().unwrap();
     }
 }

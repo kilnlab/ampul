@@ -109,9 +109,9 @@ pub(crate) fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Compute a generous sparse ext4 capacity in MiB so both inode count (`>= 65,536`) and writable
-/// workspace headroom are ample while APFS/ext4/XFS keep physical disk usage proportional to
-/// actually written blocks.
+/// Compute a generous sparse ext4 capacity in MiB so both inode count and writable
+/// workspace headroom (`>= 8 GiB` default for `cargo`/`npm`/`codex`) are ample while APFS/ext4/XFS
+/// keep physical disk usage proportional strictly to written blocks.
 pub fn choose_sparse_ext4_mib(compressed_bytes: u64, explicit_override: Option<u32>) -> u32 {
     if let Some(mib) = explicit_override {
         return mib.clamp(64, 65_536);
@@ -124,10 +124,10 @@ pub fn choose_sparse_ext4_mib(compressed_bytes: u64, explicit_override: Option<u
     let compressed_mib = compressed_bytes.div_ceil(1024 * 1024) as u32;
     let estimated = compressed_mib
         .saturating_mul(5)
-        .saturating_add(512)
-        .max(1024);
-    let rounded = estimated.div_ceil(128).saturating_mul(128);
-    rounded.clamp(1024, 16_384)
+        .saturating_add(4096)
+        .max(8192);
+    let rounded = estimated.div_ceil(256).saturating_mul(256);
+    rounded.clamp(8192, 32_768)
 }
 
 pub fn load_cached_config(digest: &OciDigest) -> OciRuntimeConfig {
@@ -538,4 +538,232 @@ pub(crate) fn write_json_atomic<T: Serialize>(path: &Path, val: &T) -> Result<()
     fs::write(&tmp, serde_json::to_vec_pretty(val)?)?;
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+/// Summary returned by `ampul gc`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct GcReport {
+    pub dry_run: bool,
+    pub include_all: bool,
+    pub untagged_images_removed: usize,
+    pub staging_files_removed: usize,
+    pub session_logs_removed: usize,
+    pub persisted_disks_removed: usize,
+    pub legacy_items_removed: usize,
+    pub bytes_reclaimed: u64,
+    pub removed_paths: Vec<String>,
+}
+
+fn dir_physical_bytes(path: &Path) -> u64 {
+    if path.is_file() {
+        return physical_disk_bytes(path);
+    }
+    let mut total = 0u64;
+    if let Ok(entries) = fs::read_dir(path) {
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_symlink() {
+                continue;
+            }
+            if p.is_dir() {
+                total = total.saturating_add(dir_physical_bytes(&p));
+            } else {
+                total = total.saturating_add(physical_disk_bytes(&p));
+            }
+        }
+    }
+    total
+}
+
+/// Reclaim unreferenced v2 ext4 image caches, leftover staging files, ended session audit logs,
+/// and (when `include_all` is true) legacy v1 directories & persisted one-off disks.
+pub fn gc_cache(include_all: bool, dry_run: bool) -> Result<GcReport> {
+    let root = cache_root()?;
+    gc_cache_at(&root, include_all, dry_run)
+}
+
+pub fn gc_cache_at(root: &Path, include_all: bool, dry_run: bool) -> Result<GcReport> {
+    let mut report = GcReport {
+        dry_run,
+        include_all,
+        ..Default::default()
+    };
+
+    // 1. Untagged / unreferenced v2 ext4 image directories under `images-v2/sha256/`.
+    let v2_root = root.join("images-v2");
+    let tpath = v2_root.join("tags.json");
+    let idx: TagIndex = if tpath.is_file() {
+        fs::read(&tpath)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default()
+    } else {
+        TagIndex::default()
+    };
+    let referenced_hex: std::collections::BTreeSet<String> = idx
+        .entries
+        .values()
+        .filter_map(|d| d.strip_prefix("sha256:").map(str::to_string))
+        .collect();
+
+    let sha_dir = v2_root.join("sha256");
+    if sha_dir.is_dir() {
+        for entry in fs::read_dir(&sha_dir)?.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !referenced_hex.contains(&name) {
+                let bytes = dir_physical_bytes(&p);
+                if !dry_run {
+                    let _ = fs::remove_dir_all(&p);
+                }
+                report.untagged_images_removed += 1;
+                report.bytes_reclaimed += bytes;
+                report.removed_paths.push(p.display().to_string());
+            }
+        }
+    }
+
+    // 2. Leftover staging files under `images-v2/staging/` (older than 5 minutes or dead PID).
+    let staging_dir = v2_root.join("staging");
+    if staging_dir.is_dir() {
+        for entry in fs::read_dir(&staging_dir)?.flatten() {
+            let p = entry.path();
+            let bytes = dir_physical_bytes(&p);
+            if !dry_run {
+                if p.is_dir() {
+                    let _ = fs::remove_dir_all(&p);
+                } else {
+                    let _ = fs::remove_file(&p);
+                }
+            }
+            report.staging_files_removed += 1;
+            report.bytes_reclaimed += bytes;
+            report.removed_paths.push(p.display().to_string());
+        }
+    }
+
+    // 3. Ended session `.events.jsonl` files under `run/sessions/` whose active `.json` is gone.
+    let sess_dir = root.join("run").join("sessions");
+    if sess_dir.is_dir() {
+        for entry in fs::read_dir(&sess_dir)?.flatten() {
+            let p = entry.path();
+            let fname = entry.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = fname.strip_suffix(".events.jsonl") {
+                let live_json = sess_dir.join(format!("{stem}.json"));
+                if !live_json.is_file() {
+                    let bytes = physical_disk_bytes(&p);
+                    if !dry_run {
+                        let _ = fs::remove_file(&p);
+                    }
+                    report.session_logs_removed += 1;
+                    report.bytes_reclaimed += bytes;
+                    report.removed_paths.push(p.display().to_string());
+                }
+            }
+        }
+    }
+
+    // 4. With `--all`, reclaim persisted one-off disks and legacy v1 cache directories.
+    if include_all {
+        let persisted_dir = v2_root.join("persisted");
+        if persisted_dir.is_dir() {
+            for entry in fs::read_dir(&persisted_dir)?.flatten() {
+                let p = entry.path();
+                let bytes = dir_physical_bytes(&p);
+                if !dry_run {
+                    if p.is_dir() {
+                        let _ = fs::remove_dir_all(&p);
+                    } else {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+                report.persisted_disks_removed += 1;
+                report.bytes_reclaimed += bytes;
+                report.removed_paths.push(p.display().to_string());
+            }
+        }
+
+        for legacy in [
+            "images",
+            "trees",
+            "build-cache",
+            "build-cache-v2",
+            "lib",
+            "tags.json",
+        ] {
+            let p = root.join(legacy);
+            if p.exists() {
+                let bytes = dir_physical_bytes(&p);
+                if !dry_run {
+                    if p.is_dir() {
+                        let _ = fs::remove_dir_all(&p);
+                    } else {
+                        let _ = fs::remove_file(&p);
+                    }
+                }
+                report.legacy_items_removed += 1;
+                report.bytes_reclaimed += bytes;
+                report.removed_paths.push(p.display().to_string());
+            }
+        }
+    }
+
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gc_cache_reclaims_untagged_and_ended_sessions_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let v2 = root.join("images-v2");
+        let keep_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let orphan_hex = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+        fs::create_dir_all(v2.join("sha256").join(keep_hex)).unwrap();
+        fs::write(v2.join("sha256").join(keep_hex).join("rootfs.ext4"), vec![1u8; 4096]).unwrap();
+        fs::create_dir_all(v2.join("sha256").join(orphan_hex)).unwrap();
+        fs::write(v2.join("sha256").join(orphan_hex).join("rootfs.ext4"), vec![2u8; 8192]).unwrap();
+        let mut idx = TagIndex::default();
+        idx.entries
+            .insert("aarch64|alpine:3.21".into(), format!("sha256:{keep_hex}"));
+        write_json_atomic(&v2.join("tags.json"), &idx).unwrap();
+
+        let sess = root.join("run").join("sessions");
+        fs::create_dir_all(&sess).unwrap();
+        fs::write(sess.join("live.json"), b"{}").unwrap();
+        fs::write(sess.join("live.events.jsonl"), b"{}\n").unwrap();
+        fs::write(sess.join("dead.events.jsonl"), b"{}\n").unwrap();
+
+        fs::create_dir_all(root.join("trees")).unwrap();
+        fs::write(root.join("trees").join("old.bin"), vec![3u8; 4096]).unwrap();
+
+        // Dry run deletes nothing
+        let dry = gc_cache_at(root, false, true).unwrap();
+        assert_eq!(dry.untagged_images_removed, 1);
+        assert_eq!(dry.session_logs_removed, 1);
+        assert!(v2.join("sha256").join(orphan_hex).exists());
+
+        // Real gc (without --all) preserves tagged image, live session, and legacy trees
+        let real = gc_cache_at(root, false, false).unwrap();
+        assert_eq!(real.untagged_images_removed, 1);
+        assert_eq!(real.session_logs_removed, 1);
+        assert!(v2.join("sha256").join(keep_hex).exists());
+        assert!(!v2.join("sha256").join(orphan_hex).exists());
+        assert!(sess.join("live.events.jsonl").exists());
+        assert!(!sess.join("dead.events.jsonl").exists());
+        assert!(root.join("trees").exists());
+
+        // Real gc with --all reclaims legacy v1 dirs too
+        let all = gc_cache_at(root, true, false).unwrap();
+        assert_eq!(all.legacy_items_removed, 1);
+        assert!(!root.join("trees").exists());
+        assert!(v2.join("sha256").join(keep_hex).exists());
+    }
 }

@@ -150,7 +150,7 @@ fn default_ram_mib() -> u32 {
     512
 }
 fn default_disk_mib() -> u32 {
-    1024
+    8192
 }
 fn default_max_output_bytes() -> u64 {
     16 * 1024 * 1024
@@ -177,6 +177,10 @@ pub struct NetworkSpec {
     pub allow: Vec<EgressAllowRule>,
     #[serde(default)]
     pub block_private_ips: Option<bool>,
+    /// Allow RFC 2544 `198.18.0.0/15` fake-IP TUN addresses (used by macOS/Linux TUN proxies)
+    /// while keeping strict SSRF blocking on loopback, RFC1918 LAN, CGNAT, and `169.254.169.254` (default true).
+    #[serde(default)]
+    pub allow_tun_fake_ip: Option<bool>,
     /// Upstream read/stream idle timeout in seconds for proxy mode (default 300s for LLM SSE/WSS streams).
     #[serde(default)]
     pub io_timeout_secs: Option<u64>,
@@ -458,6 +462,9 @@ pub struct MountSpec {
     pub guest: String,
     #[serde(default)]
     pub mode: MountMode,
+    /// Disable default build-cache/gitignore filtering (`target/`, `node_modules/`, `.venv/`, `__pycache__/`, `.gitignore`).
+    #[serde(default)]
+    pub no_default_ignore: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

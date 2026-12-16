@@ -7,8 +7,8 @@
 # - Host `ampul-netproxy` dynamically reloads `~/.codex/auth.json` on every outbound request and swaps
 #   placeholders strictly on allowlisted HTTPS/WebSocket (`wss://`) calls to `chatgpt.com`/`api.openai.com`.
 # - Host `.env`, `~/.ssh`, `~/.aws`, and symlink bypasses are excluded from `-v ./repo:/work`.
-# - Note: if your host routes traffic via a local fake-IP TUN proxy (`198.18.0.0/15`), set
-#   `block_private_ips: false` under `network:`.
+# - Fake-IP TUN proxies (`198.18.0.0/15`) and host `HTTPS_PROXY` work automatically while strict
+#   SSRF blocking stays enforced on loopback (`127/8`), RFC1918 LAN, and cloud metadata (`169.254.169.254`).
 #
 # Usage:
 #   ampul run --spec examples/codex-yolo-run.yaml --persist-disk -v ./my-repo:/work -- \

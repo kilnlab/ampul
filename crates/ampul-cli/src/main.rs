@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -8,18 +8,18 @@ use ampul_control::{
     ActivePortForward, ApplyOptions, FanoutOptions, PromoteOptions, RunOptions,
     SnapshotSaveOptions, TemplateBuildOptions, apply_ext4_to_host, build_template,
     diff_ext4_vs_ext4, diff_ext4_vs_host, list_active_sessions, load_audit_summary,
-    parse_upstream_override, parse_volume_flag, promote_branch, resolve_disk_source, run_fanout,
-    run_mcp_stdio_server, run_sandbox, save_live_snapshot_bundle, split_command_tokens,
-    stdin_is_tty,
+    parse_allow_flag, parse_upstream_override, parse_volume_flag, promote_branch,
+    resolve_disk_source, run_fanout, run_mcp_stdio_server, run_sandbox, save_live_snapshot_bundle,
+    split_command_tokens, stdin_is_tty,
 };
 use ampul_core::hot_store::HotStateStore;
 use ampul_core::proto::StreamKind;
-use ampul_core::spec::PortSpec;
+use ampul_core::spec::{MountMode, PortSpec};
 use ampul_core::types::Arch;
 use ampul_hypervisor::ChunkCallback;
 use ampul_image::import::import_archive;
 use ampul_image::oci::{pull_oci, resolve_or_pull};
-use ampul_image::store::{list_cached_images, remove_cached_image, resolve_cached_image};
+use ampul_image::store::{gc_cache, list_cached_images, remove_cached_image, resolve_cached_image};
 use clap::{Parser, Subcommand};
 
 static CANCEL_SIGNAL: AtomicBool = AtomicBool::new(false);
@@ -242,6 +242,18 @@ enum Commands {
         /// Opt-in to syncing sensitive host credential files (`.env`, `.ssh`, `.aws`, `*.pem`, `*.key`).
         #[arg(long)]
         allow_sensitive_mount: bool,
+        /// Disable default `.gitignore` & heavy build-cache (`target/`, `node_modules/`, `.venv/`, `__pycache__/`) filtering on `-v` mounts.
+        #[arg(long)]
+        no_default_ignore: bool,
+        /// Quick Zero-Exposure egress allowlist (`HOST[:PORT][/PATH]`, repeatable; auto-enables `network=proxy` without writing `ampul.yaml`).
+        #[arg(long = "allow")]
+        allow: Vec<String>,
+        /// Quick Zero-Exposure host env secret name (`ENV_VAR`, repeatable; injected strictly to `--allow` hosts via random placeholder).
+        #[arg(long = "secret")]
+        secrets: Vec<String>,
+        /// After execution, display offline diff for mounted `-v` workspace(s) and prompt to atomically apply changes back to host.
+        #[arg(long)]
+        review: bool,
         /// Airgapped vsock port forwarding (`HOST:GUEST`, `BIND:HOST:GUEST`, or `PORT`). Works even with `network=none`.
         #[arg(short = 'p', long = "publish")]
         ports: Vec<String>,
@@ -302,6 +314,15 @@ enum Commands {
         /// Opt-in to syncing sensitive host credential files.
         #[arg(long)]
         allow_sensitive_mount: bool,
+        /// Disable default `.gitignore` & heavy build-cache filtering on `-v` mounts.
+        #[arg(long)]
+        no_default_ignore: bool,
+        /// Quick Zero-Exposure egress allowlist (`HOST[:PORT][/PATH]`, repeatable).
+        #[arg(long = "allow")]
+        allow: Vec<String>,
+        /// Quick Zero-Exposure host env secret name (`ENV_VAR`, repeatable).
+        #[arg(long = "secret")]
+        secrets: Vec<String>,
         /// Airgapped vsock port forwarding (`HOST:GUEST` / `BIND:HOST:GUEST`).
         #[arg(short = 'p', long = "publish")]
         ports: Vec<String>,
@@ -360,6 +381,9 @@ enum Commands {
         /// Explicitly allow applying `.git/hooks/**`, `.git/config`, `.gitattributes`, `.gitmodules`.
         #[arg(long)]
         allow_git_control: bool,
+        /// Also write back ignored ephemeral caches (`__pycache__/*.pyc`, `target/`, `node_modules/`).
+        #[arg(long)]
+        include_ignored: bool,
     },
     /// Save or inspect live RAM + CoW ext4 MicroVM snapshots.
     Snapshot {
@@ -424,6 +448,15 @@ enum Commands {
         /// Keep losing branch disks instead of discarding them immediately.
         #[arg(long)]
         keep_losers: bool,
+    },
+    /// Reclaim untagged image caches, leftover staging disks, and ended session audit logs.
+    Gc {
+        /// Also reclaim orphaned `--persist-disk` files and legacy v1 cache directories (`trees/`, `images/`, `build-cache*`).
+        #[arg(long)]
+        all: bool,
+        /// Preview reclaimable files and bytes without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Inspect live sandbox sessions registered on this host (no daemon required).
     Session {
@@ -781,6 +814,10 @@ fn run(cli: Cli) -> ampul_core::Result<i32> {
             env,
             volumes,
             allow_sensitive_mount,
+            no_default_ignore,
+            allow,
+            secrets,
+            review,
             ports,
             interactive,
             tty,
@@ -792,6 +829,11 @@ fn run(cli: Cli) -> ampul_core::Result<i32> {
             if rm && persist_disk {
                 return Err(ampul_core::Error::InvalidPolicy(
                     "cannot combine --rm with --persist-disk".into(),
+                ));
+            }
+            if review && volumes.is_empty() {
+                return Err(ampul_core::Error::InvalidPolicy(
+                    "--review requires at least one `-v HOST:GUEST` mount".into(),
                 ));
             }
             return execute_run_command(
@@ -810,6 +852,10 @@ fn run(cli: Cli) -> ampul_core::Result<i32> {
                     env,
                     volumes,
                     allow_sensitive_mount,
+                    no_default_ignore,
+                    allow,
+                    secrets,
+                    review,
                     ports,
                     interactive,
                     tty,
@@ -833,6 +879,9 @@ fn run(cli: Cli) -> ampul_core::Result<i32> {
             env,
             volumes,
             allow_sensitive_mount,
+            no_default_ignore,
+            allow,
+            secrets,
             ports,
             upstream_overrides,
             persist_disk,
@@ -864,6 +913,10 @@ fn run(cli: Cli) -> ampul_core::Result<i32> {
                     env,
                     volumes,
                     allow_sensitive_mount,
+                    no_default_ignore,
+                    allow,
+                    secrets,
+                    review: false,
                     ports,
                     interactive: true,
                     tty: true,
@@ -931,6 +984,7 @@ fn run(cli: Cli) -> ampul_core::Result<i32> {
             dry_run,
             delete,
             allow_git_control,
+            include_ignored,
         } => {
             let (source_disk, _) = resolve_disk_source(&source, branch.as_deref())?;
             let report = apply_ext4_to_host(&ApplyOptions {
@@ -940,6 +994,7 @@ fn run(cli: Cli) -> ampul_core::Result<i32> {
                 dry_run,
                 delete_missing: delete,
                 allow_git_control,
+                include_ignored,
             })?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -1129,6 +1184,26 @@ fn run(cli: Cli) -> ampul_core::Result<i32> {
                 );
             }
         }
+        Commands::Gc { all, dry_run } => {
+            let report = gc_cache(all, dry_run)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                let tag = if report.dry_run { " [DRY-RUN]" } else { "" };
+                println!(
+                    "GC{tag}: reclaimed {:.1} MiB (untagged_images={}, staging={}, session_logs={}, persisted_disks={}, legacy={})",
+                    report.bytes_reclaimed as f64 / (1024.0 * 1024.0),
+                    report.untagged_images_removed,
+                    report.staging_files_removed,
+                    report.session_logs_removed,
+                    report.persisted_disks_removed,
+                    report.legacy_items_removed
+                );
+                for p in &report.removed_paths {
+                    println!("  - {p}");
+                }
+            }
+        }
         Commands::Session { sub } => match sub {
             SessionSubcommand::Ls => {
                 let sessions = list_active_sessions()?;
@@ -1192,6 +1267,10 @@ struct RunCommandArgs {
     env: Vec<String>,
     volumes: Vec<String>,
     allow_sensitive_mount: bool,
+    no_default_ignore: bool,
+    allow: Vec<String>,
+    secrets: Vec<String>,
+    review: bool,
     ports: Vec<String>,
     interactive: bool,
     tty: bool,
@@ -1212,10 +1291,20 @@ fn execute_run_command(json_mode: bool, args: RunCommandArgs) -> ampul_core::Res
         (None, Some(f)) => Some(f),
         (None, None) => None,
     };
-    let mounts = args
+    let mut mounts = args
         .volumes
         .iter()
         .map(|raw| parse_volume_flag(raw))
+        .collect::<ampul_core::Result<Vec<_>>>()?;
+    if args.no_default_ignore {
+        for m in &mut mounts {
+            m.no_default_ignore = true;
+        }
+    }
+    let allow_rules = args
+        .allow
+        .iter()
+        .map(|raw| parse_allow_flag(raw))
         .collect::<ampul_core::Result<Vec<_>>>()?;
     let ports = args
         .ports
@@ -1277,6 +1366,17 @@ fn execute_run_command(json_mode: bool, args: RunCommandArgs) -> ampul_core::Res
         }) as ampul_control::PortForwardCallback)
     };
 
+    let review_mounts: Vec<(PathBuf, String)> = if args.review {
+        mounts
+            .iter()
+            .filter(|m| m.mode == MountMode::CowSync)
+            .map(|m| (PathBuf::from(&m.host), m.guest.clone()))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let effective_persist_disk = args.persist_disk || args.review;
+
     let opts = RunOptions {
         spec_path: args.spec,
         image,
@@ -1292,12 +1392,14 @@ fn execute_run_command(json_mode: bool, args: RunCommandArgs) -> ampul_core::Res
         uid: None,
         gid: None,
         allow_root: args.allow_root,
-        persist_disk: args.persist_disk,
+        persist_disk: effective_persist_disk,
         mounts,
         allow_sensitive_mounts: args.allow_sensitive_mount,
         ports,
         interactive: args.interactive,
         tty: args.tty,
+        allow_rules,
+        secret_envs: args.secrets,
         upstream_overrides: parse_overrides(&args.upstream_overrides)?,
         on_chunk,
         on_port_forward,
@@ -1312,21 +1414,114 @@ fn execute_run_command(json_mode: bool, args: RunCommandArgs) -> ampul_core::Res
     if json_mode {
         println!("{}", serde_json::to_string_pretty(&bill)?);
     } else if !args.tty {
+        let l3_detail = format_blocked_summary(bill.blocked_l3_ips.iter().map(String::as_str));
+        let l7_unique: BTreeSet<&str> = bill.blocked_l7_hosts.iter().map(String::as_str).collect();
+        let l7_detail = format_blocked_summary(l7_unique.into_iter());
         eprintln!(
-            "[ampul] exit={} boot={}ms exec={}ms blocked_l3={} blocked_l7={} injections={} redactions={}",
+            "[ampul] exit={} boot={}ms exec={}ms blocked_l3={}{} blocked_l7={}{} injections={} redactions={}",
             bill.exit_code,
             bill.boot_ms,
             bill.exec_ms,
             bill.blocked_l3_ips.len(),
+            l3_detail,
             bill.blocked_l7_hosts.len(),
+            l7_detail,
             bill.allowed_injections,
             bill.redactions
         );
     }
+
+    // `--review`: display offline diff for each CowSync mount and optionally apply back to host.
+    if args.review {
+        if let Some(ref disk_str) = bill.disk_path {
+            let disk_p = PathBuf::from(disk_str);
+            for (host_dir, guest_prefix) in &review_mounts {
+                if !host_dir.is_dir() {
+                    continue;
+                }
+                let diff = diff_ext4_vs_host(&disk_p, guest_prefix, host_dir, !json_mode)?;
+                let changed = diff.added.len() + diff.modified.len() + diff.deleted.len();
+                if changed == 0 {
+                    if !json_mode {
+                        eprintln!("[ampul review] no changes under {guest_prefix}");
+                    }
+                    continue;
+                }
+                if !json_mode {
+                    eprintln!(
+                        "\n[ampul review] {guest_prefix} -> {} (+{} ~{} -{})",
+                        host_dir.display(),
+                        diff.added.len(),
+                        diff.modified.len(),
+                        diff.deleted.len()
+                    );
+                    for p in &diff.added {
+                        eprintln!("  + {p}");
+                    }
+                    for p in &diff.modified {
+                        eprintln!("  ~ {p}");
+                    }
+                    for p in &diff.deleted {
+                        eprintln!("  - {p}");
+                    }
+                    for (file, body) in &diff.text_diffs {
+                        eprintln!("--- {file}");
+                        eprint!("{body}");
+                    }
+                    if stdin_is_tty() {
+                        eprint!("Apply these changes to {}? [y/N] ", host_dir.display());
+                        let _ = std::io::stderr().flush();
+                        let mut answer = String::new();
+                        if std::io::stdin().read_line(&mut answer).is_ok() {
+                            let ans = answer.trim().to_ascii_lowercase();
+                            if ans == "y" || ans == "yes" {
+                                let rep = apply_ext4_to_host(&ApplyOptions {
+                                    source_disk: disk_p.clone(),
+                                    from_guest: guest_prefix.clone(),
+                                    to_host: host_dir.clone(),
+                                    dry_run: false,
+                                    delete_missing: false,
+                                    allow_git_control: false,
+                                    include_ignored: false,
+                                })?;
+                                eprintln!(
+                                    "[ampul review] applied {} file(s) ({} bytes, blocked_git={})",
+                                    rep.written.len(),
+                                    rep.bytes_written,
+                                    rep.blocked_git_control.len()
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if !args.persist_disk {
+                let _ = std::fs::remove_file(&disk_p);
+            }
+        }
+    }
+
     if bill.timed_out {
         return Ok(124);
     }
     Ok(bill.exit_code)
+}
+
+fn format_blocked_summary<'a>(items: impl Iterator<Item = &'a str>) -> String {
+    let list: Vec<&str> = items.collect();
+    if list.is_empty() {
+        return String::new();
+    }
+    const MAX_SHOW: usize = 6;
+    if list.len() <= MAX_SHOW {
+        format!(" [{}]", list.join(", "))
+    } else {
+        format!(
+            " [{}, +{} more]",
+            list[..MAX_SHOW].join(", "),
+            list.len() - MAX_SHOW
+        )
+    }
 }
 
 #[cfg(test)]
@@ -1485,9 +1680,31 @@ mod tests {
                 "/work",
                 "--to",
                 "./repo",
-                "--dry-run"
+                "--dry-run",
+                "--include-ignored"
             ])
             .is_ok()
         );
+        assert!(
+            Cli::try_parse_from([
+                "ampul",
+                "run",
+                "--review",
+                "--no-default-ignore",
+                "--allow",
+                "api.openai.com/v1/*",
+                "--secret",
+                "OPENAI_API_KEY",
+                "-v",
+                ".:/work",
+                "python:3.12-alpine",
+                "--",
+                "python3",
+                "-V"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["ampul", "gc", "--all", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["ampul", "session", "ls"]).is_ok());
     }
 }

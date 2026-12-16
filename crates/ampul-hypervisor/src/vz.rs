@@ -495,14 +495,9 @@ impl VzVmSession {
             .is_some_and(|p| p.mode == NetworkMode::Proxy)
         {
             if let Some(ca_pem) = session.proxy_ca_cert_pem() {
-                session.mux()?.write_file(
-                    GUEST_PROXY_CA_PATH,
-                    0o644,
-                    0,
-                    0,
-                    ca_pem.as_bytes(),
-                    None,
-                )?;
+                session
+                    .mux()?
+                    .install_proxy_ca_system_wide(GUEST_PROXY_CA_PATH, ca_pem)?;
             }
         }
         Ok(session)

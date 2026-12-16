@@ -155,6 +155,8 @@ pub struct NetProxyConfig {
     pub credentials: Vec<ResolvedCredential>,
     /// Block private/loopback/link-local IPs for non-overridden DNS resolutions (default true).
     pub block_private_ips: bool,
+    /// Allow RFC 2544 `198.18.0.0/15` fake-IP TUN addresses while still blocking loopback, LAN, and cloud metadata (default true).
+    pub allow_tun_fake_ip: bool,
     /// Upstream read & streaming idle timeout in seconds (default 300s for LLM SSE/WebSocket streams).
     pub io_timeout_secs: u64,
     /// Optional live audit callback invoked on each L3/L7/injection event.
@@ -175,6 +177,7 @@ impl Default for NetProxyConfig {
             allow_rules: Vec::new(),
             credentials: Vec::new(),
             block_private_ips: true,
+            allow_tun_fake_ip: true,
             io_timeout_secs: DEFAULT_PROXY_IO_TIMEOUT_SECS,
             on_audit_event: None,
             local_upstream_overrides: BTreeMap::new(),

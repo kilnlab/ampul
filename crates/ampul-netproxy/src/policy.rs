@@ -44,6 +44,7 @@ impl PreparedNetworkPolicy {
         let mut proxy_config = NetProxyConfig {
             mode: spec.network.mode,
             block_private_ips: spec.network.block_private_ips.unwrap_or(true),
+            allow_tun_fake_ip: spec.network.allow_tun_fake_ip.unwrap_or(true),
             io_timeout_secs: spec.network.io_timeout_secs.unwrap_or(300),
             allow_rules: spec.network.allow.clone(),
             ..NetProxyConfig::default()

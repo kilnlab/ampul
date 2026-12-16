@@ -26,6 +26,10 @@ pub struct MountSyncReport {
     pub bytes_synced: u64,
     pub skipped_sensitive: Vec<String>,
     pub skipped_oversized: Vec<String>,
+    #[serde(default)]
+    pub skipped_ignored: usize,
+    #[serde(default)]
+    pub bulk_tar_used: bool,
 }
 
 /// Offline diff summary comparing an isolated ext4 disk against a base ext4 disk or host directory.
@@ -52,6 +56,8 @@ pub struct ApplyReport {
     pub unchanged: usize,
     pub deleted: Vec<String>,
     pub blocked_git_control: Vec<String>,
+    #[serde(default)]
+    pub skipped_ignored: usize,
     pub bytes_written: u64,
 }
 
@@ -89,6 +95,7 @@ pub fn parse_volume_flag(raw: &str) -> Result<MountSpec> {
         host: host.trim().to_string(),
         guest: guest.trim().to_string(),
         mode,
+        no_default_ignore: false,
     })
 }
 
@@ -101,6 +108,7 @@ pub fn validate_mount_spec(spec: &MountSpec) -> Result<MountSpec> {
         host: spec.host.trim().to_string(),
         guest,
         mode: spec.mode,
+        no_default_ignore: spec.no_default_ignore,
     })
 }
 
@@ -161,6 +169,189 @@ pub fn is_sensitive_rel_path(rel: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Default ephemeral build-cache / bytecode directories skipped during mount, diff, and apply.
+const DEFAULT_IGNORED_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".parcel-cache",
+    ".tox",
+];
+
+#[derive(Clone, Debug)]
+struct IgnoreRule {
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    pattern: String,
+}
+
+/// Lightweight `.gitignore` + `.ampulignore` + heavy build-cache matcher used symmetrically
+/// across mount sync (host -> guest), offline diff, and atomic apply (guest -> host).
+#[derive(Clone, Debug, Default)]
+pub struct MountIgnoreMatcher {
+    use_defaults: bool,
+    rules: Vec<IgnoreRule>,
+}
+
+impl MountIgnoreMatcher {
+    pub fn disabled() -> Self {
+        Self {
+            use_defaults: false,
+            rules: Vec::new(),
+        }
+    }
+
+    pub fn for_host_root(host_root: &Path, use_defaults: bool) -> Self {
+        let mut m = Self {
+            use_defaults,
+            rules: Vec::new(),
+        };
+        if !use_defaults {
+            return m;
+        }
+        // Load `.gitignore` first, then `.ampulignore` (so `.ampulignore` can override with `!`).
+        for fname in [".gitignore", ".ampulignore"] {
+            let p = host_root.join(fname);
+            if let Ok(raw) = fs::read_to_string(&p) {
+                m.parse_ignore_text(&raw);
+            }
+        }
+        m
+    }
+
+    fn parse_ignore_text(&mut self, raw: &str) {
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let (negated, rest) = match trimmed.strip_prefix('!') {
+                Some(r) => (true, r.trim()),
+                None => (false, trimmed),
+            };
+            if rest.is_empty() {
+                continue;
+            }
+            let dir_only = rest.ends_with('/');
+            let rest = rest.trim_end_matches('/');
+            let (anchored, pat) = match rest.strip_prefix('/') {
+                Some(r) => (true, r),
+                None => (rest.contains('/'), rest),
+            };
+            if pat.is_empty() {
+                continue;
+            }
+            self.rules.push(IgnoreRule {
+                negated,
+                dir_only,
+                anchored,
+                pattern: pat.to_string(),
+            });
+        }
+    }
+
+    /// Check whether a root-relative POSIX path (e.g. `target`, `src/__pycache__/a.pyc`) should be skipped.
+    pub fn is_ignored(&self, rel_path: &str, is_dir: bool) -> bool {
+        let rel = rel_path.trim_matches('/');
+        if rel.is_empty() {
+            return false;
+        }
+        let leaf = rel.rsplit('/').next().unwrap_or(rel);
+        if leaf == ".DS_Store" {
+            return true;
+        }
+        if !self.use_defaults {
+            return false;
+        }
+        // Never ignore `.git` metadata by default (agents need git status/diff inside /work).
+        if rel == ".git" || rel.starts_with(".git/") {
+            return false;
+        }
+
+        let mut ignored = false;
+        // 1. Built-in heavy build-cache directories and bytecode files.
+        let segs: Vec<&str> = rel.split('/').collect();
+        if segs.iter().any(|s| DEFAULT_IGNORED_DIRS.contains(s))
+            || (!is_dir && (leaf.ends_with(".pyc") || leaf.ends_with(".pyo")))
+        {
+            ignored = true;
+        }
+
+        // 2. Project `.gitignore` and `.ampulignore` rules (last match wins, `!` un-ignores).
+        for rule in &self.rules {
+            if rule.dir_only && !is_dir {
+                // Also match files inside an ignored directory segment!
+                let dir_match = segs
+                    .iter()
+                    .take(segs.len().saturating_sub(1))
+                    .enumerate()
+                    .any(|(idx, seg)| {
+                        if rule.anchored {
+                            let prefix = segs[..=idx].join("/");
+                            glob_match(&rule.pattern, &prefix)
+                        } else {
+                            glob_match(&rule.pattern, seg)
+                        }
+                    });
+                if dir_match {
+                    ignored = !rule.negated;
+                }
+                continue;
+            }
+            let matched = if rule.anchored {
+                glob_match(&rule.pattern, rel)
+            } else {
+                glob_match(&rule.pattern, leaf) || glob_match(&rule.pattern, rel)
+            };
+            if matched {
+                ignored = !rule.negated;
+            }
+        }
+        ignored
+    }
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    glob_match_slice(&p, &t)
+}
+
+fn glob_match_slice(p: &[char], t: &[char]) -> bool {
+    if p.is_empty() {
+        return t.is_empty();
+    }
+    if p.len() >= 2 && p[0] == '*' && p[1] == '*' {
+        let rest = if p.len() >= 3 && p[2] == '/' {
+            &p[3..]
+        } else {
+            &p[2..]
+        };
+        if glob_match_slice(rest, t) {
+            return true;
+        }
+        return !t.is_empty() && glob_match_slice(p, &t[1..]);
+    }
+    match p[0] {
+        '*' => {
+            if glob_match_slice(&p[1..], t) {
+                return true;
+            }
+            !t.is_empty() && t[0] != '/' && glob_match_slice(p, &t[1..])
+        }
+        '?' => !t.is_empty() && t[0] != '/' && glob_match_slice(&p[1..], &t[1..]),
+        c => !t.is_empty() && t[0] == c && glob_match_slice(&p[1..], &t[1..]),
+    }
 }
 
 /// Git control files blocked from host writeback by default in `ampul apply` (anti-RCE guard).
@@ -256,6 +447,12 @@ pub fn sync_mounts_into_vm(
                 MountMode::ReadOnly => ro_dirs.push(spec.guest.clone()),
             }
         }
+        let env_no_ignore =
+            std::env::var("AMPUL_NO_DEFAULT_IGNORE").is_ok_and(|v| v == "1" || v == "true");
+        let matcher = MountIgnoreMatcher::for_host_root(
+            &canon_root,
+            !spec.no_default_ignore && !env_no_ignore,
+        );
         collect_host_dir_files(
             &canon_root,
             &canon_root,
@@ -264,6 +461,7 @@ pub fn sync_mounts_into_vm(
             target_gid,
             ro_mask,
             allow_sensitive,
+            &matcher,
             &mut queue,
             &mut report,
         )?;
@@ -274,29 +472,44 @@ pub fn sync_mounts_into_vm(
         .into_iter()
         .partition(|item| item.size <= MAX_SINGLE_FRAME_FILE_BYTES);
 
-    // Pipeline <= 3 MiB writes in bounded batches over multiplexed AF_VSOCK for high throughput.
-    for batch in small_files.chunks(WRITE_PIPELINE_DEPTH) {
-        let mut inflight = Vec::with_capacity(batch.len());
-        for item in batch {
-            let data = fs::read(&item.host_path)?;
-            let rx = mux.unary_async(
-                WireMessage::WriteFile {
-                    path: item.guest_path.clone(),
-                    mode: item.mode,
-                    uid: item.uid,
-                    gid: item.gid,
-                    mtime_secs: item.mtime_secs,
-                    in_ram_tmpfs: false,
-                },
-                &data,
-            )?;
-            inflight.push((item.size, rx));
+    // Fast path: when syncing > 16 small files, pack into one POSIX tar stream over ExecStdin
+    // (10-20x faster on real codebases than per-file RPC roundtrips), transparently falling back
+    // to pipelined WriteFile on scratch/distroless guests without `tar`.
+    let mut bulk_done = false;
+    if small_files.len() > 16 {
+        if let Ok(bytes_synced) = try_sync_files_via_tar_stream(mux, &small_files) {
+            report.files_synced += small_files.len();
+            report.bytes_synced += bytes_synced;
+            report.bulk_tar_used = true;
+            bulk_done = true;
         }
-        for (sz, rx) in inflight {
-            rx.recv_timeout(Duration::from_secs(30))
-                .map_err(|_| Error::Timeout(30_000))??;
-            report.files_synced += 1;
-            report.bytes_synced += sz;
+    }
+
+    if !bulk_done {
+        // Pipeline <= 3 MiB writes in bounded batches over multiplexed AF_VSOCK.
+        for batch in small_files.chunks(WRITE_PIPELINE_DEPTH) {
+            let mut inflight = Vec::with_capacity(batch.len());
+            for item in batch {
+                let data = fs::read(&item.host_path)?;
+                let rx = mux.unary_async(
+                    WireMessage::WriteFile {
+                        path: item.guest_path.clone(),
+                        mode: item.mode,
+                        uid: item.uid,
+                        gid: item.gid,
+                        mtime_secs: item.mtime_secs,
+                        in_ram_tmpfs: false,
+                    },
+                    &data,
+                )?;
+                inflight.push((item.size, rx));
+            }
+            for (sz, rx) in inflight {
+                rx.recv_timeout(Duration::from_secs(30))
+                    .map_err(|_| Error::Timeout(30_000))??;
+                report.files_synced += 1;
+                report.bytes_synced += sz;
+            }
         }
     }
 
@@ -319,6 +532,72 @@ pub fn sync_mounts_into_vm(
     finalize_mount_permissions(mux, &cow_dirs, &ro_dirs, eff_uid, eff_gid);
 
     Ok(report)
+}
+
+/// Pack small mount files into a single POSIX tar archive and stream over one `ExecStdin` call.
+fn try_sync_files_via_tar_stream(
+    mux: &VsockMuxClient,
+    files: &[PendingHostFile],
+) -> Result<u64> {
+    let mut tar_buf: Vec<u8> = Vec::with_capacity(files.len() * 2048);
+    let mut total_payload = 0u64;
+    {
+        let mut tb = tar::Builder::new(&mut tar_buf);
+        for item in files {
+            let rel = item.guest_path.trim_start_matches('/');
+            if rel.is_empty() {
+                continue;
+            }
+            let data = fs::read(&item.host_path)?;
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_entry_type(tar::EntryType::Regular);
+            hdr.set_size(data.len() as u64);
+            hdr.set_mode(item.mode);
+            hdr.set_uid(u64::from(item.uid));
+            hdr.set_gid(u64::from(item.gid));
+            hdr.set_mtime(item.mtime_secs.unwrap_or(0).max(0) as u64);
+            tb.append_data(&mut hdr, rel, data.as_slice())?;
+            total_payload += data.len() as u64;
+        }
+        tb.finish()?;
+    }
+
+    let (exec_id, rx) = mux.start_exec(
+        &ExecRequest {
+            uid: 0,
+            gid: 0,
+            workdir: "/".to_string(),
+            argv: vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                "tar -xf - -C /".to_string(),
+            ],
+            env: Vec::new(),
+            pty: None,
+            timeout_ms: Some(120_000),
+            allow_root: true,
+            max_output_bytes: 64 * 1024,
+        },
+        None,
+    )?;
+
+    const CHUNK_SIZE: usize = 256 * 1024;
+    for chunk in tar_buf.chunks(CHUNK_SIZE) {
+        mux.send_stdin(exec_id, chunk, false)?;
+    }
+    mux.send_stdin(exec_id, &[], true)?;
+
+    let outcome = rx
+        .recv_timeout(Duration::from_secs(125))
+        .map_err(|_| Error::Timeout(125_000))??;
+    if outcome.exit_code != 0 {
+        return Err(Error::Hypervisor(format!(
+            "bulk tar extract failed (exit={}): {}",
+            outcome.exit_code,
+            String::from_utf8_lossy(&outcome.stderr).trim()
+        )));
+    }
+    Ok(total_payload)
 }
 
 /// Write a file of arbitrary size into the running guest ext4 filesystem.
@@ -502,6 +781,7 @@ fn collect_host_dir_files(
     gid: u32,
     ro_mask: u32,
     allow_sensitive: bool,
+    matcher: &MountIgnoreMatcher,
     out: &mut Vec<PendingHostFile>,
     report: &mut MountSyncReport,
 ) -> Result<()> {
@@ -527,6 +807,11 @@ fn collect_host_dir_files(
         }
 
         let sym_meta = fs::symlink_metadata(&path)?;
+        let is_dir = sym_meta.is_dir();
+        if matcher.is_ignored(&rel_str, is_dir) {
+            report.skipped_ignored += 1;
+            continue;
+        }
         if sym_meta.file_type().is_symlink() {
             // Refuse symlink escapes outside the mounted root directory.
             let Ok(resolved) = fs::canonicalize(&path) else {
@@ -573,7 +858,7 @@ fn collect_host_dir_files(
             continue;
         }
 
-        if sym_meta.is_dir() {
+        if is_dir {
             collect_host_dir_files(
                 canon_root,
                 &path,
@@ -582,6 +867,7 @@ fn collect_host_dir_files(
                 gid,
                 ro_mask,
                 allow_sensitive,
+                matcher,
                 out,
                 report,
             )?;
@@ -676,13 +962,21 @@ fn read_host_dir_map(
     host_dir: &Path,
     ignore_sensitive: bool,
     keep_small_bytes: bool,
+    matcher: &MountIgnoreMatcher,
 ) -> Result<BTreeMap<String, FileFingerprint>> {
     let mut out = BTreeMap::new();
     if !host_dir.exists() {
         return Ok(out);
     }
     let canon = fs::canonicalize(host_dir)?;
-    walk_host_map(&canon, &canon, ignore_sensitive, keep_small_bytes, &mut out)?;
+    walk_host_map(
+        &canon,
+        &canon,
+        ignore_sensitive,
+        keep_small_bytes,
+        matcher,
+        &mut out,
+    )?;
     Ok(out)
 }
 
@@ -691,6 +985,7 @@ fn walk_host_map(
     cur: &Path,
     ignore_sensitive: bool,
     keep_small_bytes: bool,
+    matcher: &MountIgnoreMatcher,
     out: &mut BTreeMap<String, FileFingerprint>,
 ) -> Result<()> {
     for entry in fs::read_dir(cur)?.flatten() {
@@ -710,8 +1005,18 @@ fn walk_host_map(
         if sm.file_type().is_symlink() {
             continue;
         }
+        if matcher.is_ignored(&rel, sm.is_dir()) {
+            continue;
+        }
         if sm.is_dir() {
-            walk_host_map(canon_root, &p, ignore_sensitive, keep_small_bytes, out)?;
+            walk_host_map(
+                canon_root,
+                &p,
+                ignore_sensitive,
+                keep_small_bytes,
+                matcher,
+                out,
+            )?;
         } else if sm.is_file() {
             let data = fs::read(&p)?;
             let hash = *blake3::hash(&data).as_bytes();
@@ -754,14 +1059,27 @@ pub fn diff_ext4_vs_ext4(
 }
 
 /// Offline diff comparing a sandbox ext4 subtree (`guest_prefix`) directly against a host directory.
+/// Applies symmetrical default build-cache & `.gitignore`/`.ampulignore` filtering so ignored dirs
+/// like `target/` or `__pycache__/` never produce false-positive noise.
 pub fn diff_ext4_vs_host(
     target_disk: &Path,
     guest_prefix: &str,
     host_dir: &Path,
     include_text_diff: bool,
 ) -> Result<DiffReport> {
-    let host_map = read_host_dir_map(host_dir, true, include_text_diff)?;
-    let target_map = read_ext4_subtree_map(target_disk, guest_prefix, include_text_diff)?;
+    let env_no_ignore =
+        std::env::var("AMPUL_NO_DEFAULT_IGNORE").is_ok_and(|v| v == "1" || v == "true");
+    let matcher = if host_dir.is_dir() {
+        MountIgnoreMatcher::for_host_root(host_dir, !env_no_ignore)
+    } else {
+        MountIgnoreMatcher {
+            use_defaults: !env_no_ignore,
+            rules: Vec::new(),
+        }
+    };
+    let host_map = read_host_dir_map(host_dir, true, include_text_diff, &matcher)?;
+    let mut target_map = read_ext4_subtree_map(target_disk, guest_prefix, include_text_diff)?;
+    target_map.retain(|rel, _| !matcher.is_ignored(rel, false));
     Ok(compute_diff_report(
         host_dir.display().to_string(),
         target_disk.display().to_string(),
@@ -868,11 +1186,14 @@ pub struct ApplyOptions {
     pub dry_run: bool,
     pub delete_missing: bool,
     pub allow_git_control: bool,
+    /// When true, also write ignored ephemeral caches (`__pycache__/*.pyc`, `target/`, etc.) back to host.
+    pub include_ignored: bool,
 }
 
 /// Atomically apply files from an isolated sandbox ext4 subtree back onto a host directory.
-/// Enforces fail-closed anti-traversal, step-by-step symlink escape guards, and blocks `.git`
-/// control files (`.git/hooks/**`, `.git/config`, `.gitattributes`, `.gitmodules`) by default.
+/// Enforces fail-closed anti-traversal, step-by-step symlink escape guards, default ephemeral
+/// artifact filtering (`__pycache__/*.pyc`, `target/`, `node_modules/`, `.gitignore`), and blocks
+/// `.git` control files (`.git/hooks/**`, `.git/config`, `.gitattributes`, `.gitmodules`) by default.
 pub fn apply_ext4_to_host(opts: &ApplyOptions) -> Result<ApplyReport> {
     let norm_from = normalize_guest_abs(&opts.from_guest)?;
     let rel_prefix = norm_from.trim_start_matches('/');
@@ -885,6 +1206,17 @@ pub fn apply_ext4_to_host(opts: &ApplyOptions) -> Result<ApplyReport> {
     if !opts.dry_run {
         fs::create_dir_all(&opts.to_host)?;
     }
+
+    let matcher = if opts.include_ignored {
+        MountIgnoreMatcher::disabled()
+    } else if opts.to_host.is_dir() {
+        MountIgnoreMatcher::for_host_root(&opts.to_host, true)
+    } else {
+        MountIgnoreMatcher {
+            use_defaults: true,
+            rules: Vec::new(),
+        }
+    };
 
     let mut reader = Ext4Reader::open(&opts.source_disk)?;
     let entries = reader.walk_all()?;
@@ -913,6 +1245,11 @@ pub fn apply_ext4_to_host(opts: &ApplyOptions) -> Result<ApplyReport> {
             continue;
         }
         validate_safe_rel_path(&rel)?;
+
+        if matcher.is_ignored(&rel, false) {
+            report.skipped_ignored += 1;
+            continue;
+        }
 
         if !opts.allow_git_control && is_git_control_rel_path(&rel) {
             report.blocked_git_control.push(rel);
@@ -959,7 +1296,7 @@ pub fn apply_ext4_to_host(opts: &ApplyOptions) -> Result<ApplyReport> {
     }
 
     if opts.delete_missing && opts.to_host.is_dir() {
-        let host_map = read_host_dir_map(&opts.to_host, true, false)?;
+        let host_map = read_host_dir_map(&opts.to_host, true, false, &matcher)?;
         for host_rel in host_map.keys() {
             if seen_guest_files.contains(host_rel) {
                 continue;
@@ -1131,6 +1468,7 @@ mod tests {
             dry_run: false,
             delete_missing: true,
             allow_git_control: false,
+            include_ignored: false,
         })
         .unwrap();
         assert_eq!(applied.blocked_git_control, vec![".git/hooks/post-checkout"]);
@@ -1162,6 +1500,7 @@ mod tests {
             dry_run: false,
             delete_missing: false,
             allow_git_control: false,
+            include_ignored: false,
         })
         .unwrap_err();
         assert!(matches!(err, Error::UnsafePath(_)));
@@ -1178,11 +1517,64 @@ mod tests {
 
         let mut queue = Vec::new();
         let mut report = MountSyncReport::default();
-        collect_host_dir_files(&root, &root, "/work", 1000, 1000, 0o777, false, &mut queue, &mut report)
-            .unwrap();
+        let matcher = MountIgnoreMatcher::for_host_root(&root, true);
+        collect_host_dir_files(
+            &root,
+            &root,
+            "/work",
+            1000,
+            1000,
+            0o777,
+            false,
+            &matcher,
+            &mut queue,
+            &mut report,
+        )
+        .unwrap();
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].guest_path, "/work/ok.txt");
         assert!(report.skipped_sensitive.contains(&".env".to_string()));
         assert!(report.skipped_sensitive.contains(&"notes.txt".to_string()));
+    }
+
+    #[test]
+    fn mount_ignore_skips_heavy_caches_and_respects_gitignore_and_ampulignore() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        fs::create_dir_all(root.join("target/debug")).unwrap();
+        fs::write(root.join("target/debug/huge.bin"), b"ignored").unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        fs::write(root.join("node_modules/pkg/index.js"), b"ignored").unwrap();
+        fs::create_dir_all(root.join("src/__pycache__")).unwrap();
+        fs::write(root.join("src/__pycache__/a.cpython-312.pyc"), b"pyc").unwrap();
+        fs::write(root.join("src/main.py"), b"print(1)\n").unwrap();
+        fs::write(root.join("scratch.log"), b"log").unwrap();
+        fs::write(root.join("keep.log"), b"important").unwrap();
+        fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+        fs::write(root.join(".ampulignore"), "!keep.log\n").unwrap();
+
+        let matcher = MountIgnoreMatcher::for_host_root(&root, true);
+        let mut queue = Vec::new();
+        let mut report = MountSyncReport::default();
+        collect_host_dir_files(
+            &root,
+            &root,
+            "/work",
+            1000,
+            1000,
+            0o777,
+            false,
+            &matcher,
+            &mut queue,
+            &mut report,
+        )
+        .unwrap();
+
+        let paths: BTreeSet<String> = queue.into_iter().map(|f| f.guest_path).collect();
+        assert!(paths.contains("/work/src/main.py"));
+        assert!(paths.contains("/work/keep.log"), "ampulignore !keep.log must override gitignore");
+        assert!(!paths.contains("/work/scratch.log"));
+        assert!(!paths.iter().any(|p| p.contains("target/") || p.contains("node_modules/") || p.contains("__pycache__")));
+        assert!(report.skipped_ignored >= 4);
     }
 }

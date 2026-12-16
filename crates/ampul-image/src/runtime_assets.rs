@@ -168,7 +168,18 @@ pub fn ensure_kernel_for_profile(arch: Arch, profile: KernelProfile) -> Result<P
 
     // Stream download atomically and verify SHA-256 before moving into cache.
     let tmp = dir.join(format!("{name}.tmp.{}", std::process::id()));
-    let resp = ureq::get(url)
+    let mut agent_builder = ureq::AgentBuilder::new();
+    for env_key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
+        if let Ok(raw) = std::env::var(env_key) {
+            if let Ok(proxy) = ureq::Proxy::new(raw.trim()) {
+                agent_builder = agent_builder.proxy(proxy);
+                break;
+            }
+        }
+    }
+    let resp = agent_builder
+        .build()
+        .get(url)
         .call()
         .map_err(|e| Error::Oci(format!("failed to download kernel from {url}: {e}")))?;
     let mut reader = resp.into_reader();

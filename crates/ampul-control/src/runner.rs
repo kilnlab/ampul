@@ -7,7 +7,10 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use ampul_core::cow::cow_clone_file;
 use ampul_core::error::{Error, Result};
 use ampul_core::hot_store::HotStateStore;
-use ampul_core::spec::{MountSpec, NetworkMode, OciRuntimeConfig, PortSpec, SandboxSpec};
+use ampul_core::spec::{
+    CredentialBinding, EgressAllowRule, MountSpec, NetworkMode, NetworkSpec, OciRuntimeConfig,
+    PlaceholderFormat, PortSpec, ResourceSpec, SandboxSpec,
+};
 use ampul_core::types::{Arch, SecretName, SecretValue, scrub_secrets_counted};
 use ampul_hypervisor::{
     BackendKind, ChunkCallback, ExecRequest, SandboxStartConfig, exec_host_cancellable,
@@ -57,6 +60,10 @@ pub struct RunOptions {
     pub interactive: bool,
     /// Allocate a Linux guest PTY + host raw termios + live `SIGWINCH` forwarding (`-t`).
     pub tty: bool,
+    /// Ephemeral CLI egress allowlist rules (`--allow HOST[:PORT][/PATH]`), enabling `network.mode = proxy` without writing `ampul.yaml`.
+    pub allow_rules: Vec<EgressAllowRule>,
+    /// Ephemeral CLI host env secret names (`--secret ENV_VAR`) injected strictly to allowlisted hosts via Zero-Exposure placeholders.
+    pub secret_envs: Vec<String>,
     pub upstream_overrides: BTreeMap<String, (String, u16)>,
     pub on_chunk: Option<ChunkCallback>,
     pub on_port_forward: Option<PortForwardCallback>,
@@ -103,6 +110,54 @@ impl Drop for EphemeralDiskGuard {
             let _ = std::fs::remove_file(p);
         }
     }
+}
+
+/// Parse an ephemeral CLI `--allow HOST[:PORT][/PATH]` flag into a fail-closed `EgressAllowRule`.
+/// Examples: `api.openai.com`, `api.openai.com/v1/*`, `*.alpinelinux.org`, `example.com:8443/api/*`.
+pub fn parse_allow_flag(raw: &str) -> Result<EgressAllowRule> {
+    let s = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://");
+    if s.is_empty() {
+        return Err(Error::InvalidPolicy("--allow value cannot be empty".into()));
+    }
+    let (host_port, path_opt) = match s.find('/') {
+        Some(idx) => (&s[..idx], Some(&s[idx..])),
+        None => (s, None),
+    };
+    let (host_raw, ports) = match host_port.rsplit_once(':') {
+        Some((h, p)) => {
+            let port: u16 = p.parse().map_err(|_| {
+                Error::InvalidPolicy(format!("invalid port '{p}' in --allow '{raw}'"))
+            })?;
+            (h, vec![port])
+        }
+        None => (host_port, Vec::new()),
+    };
+    let host = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || host == "*" {
+        return Err(Error::InvalidPolicy(format!(
+            "invalid host '{host}' in --allow '{raw}' (wildcard '*' is forbidden)"
+        )));
+    }
+    let paths = match path_opt {
+        Some(p) if !p.is_empty() => vec![p.to_string()],
+        _ => vec!["/*".to_string()],
+    };
+    Ok(EgressAllowRule {
+        host,
+        paths,
+        methods: vec![
+            "GET".into(),
+            "HEAD".into(),
+            "POST".into(),
+            "PUT".into(),
+            "PATCH".into(),
+            "DELETE".into(),
+        ],
+        ports,
+    })
 }
 
 /// Parse a `host=ip:port` override string into `(host, (ip, port))`.
@@ -278,7 +333,81 @@ pub fn run_sandbox(opts: &RunOptions) -> Result<RunAuditBill> {
     for (k, v) in &opts.upstream_overrides {
         overrides.insert(k.clone(), v.clone());
     }
-    let (spec_opt, policy_opt) = load_spec_and_policy(opts.spec_path.as_deref(), &overrides)?;
+    let (mut spec_opt, mut policy_opt) =
+        load_spec_and_policy(opts.spec_path.as_deref(), &overrides)?;
+
+    // Apply ephemeral CLI `--allow` / `--secret` Zero-Exposure policy overlays (zero YAML required!).
+    if !opts.allow_rules.is_empty() || !opts.secret_envs.is_empty() {
+        let mut eff_spec = spec_opt.unwrap_or_else(|| SandboxSpec {
+            version: "2".into(),
+            name: None,
+            image: opts
+                .image
+                .clone()
+                .unwrap_or_else(|| "local:ext4".into()),
+            workdir: None,
+            user: None,
+            entrypoint: None,
+            cmd: None,
+            env: BTreeMap::new(),
+            env_from_host_json: BTreeMap::new(),
+            resources: ResourceSpec::default(),
+            network: NetworkSpec {
+                mode: NetworkMode::Proxy,
+                ..Default::default()
+            },
+            credentials: Vec::new(),
+            mounts: Vec::new(),
+            guest_files: Vec::new(),
+            ports: Vec::new(),
+            mixins: Vec::new(),
+            setup: Vec::new(),
+        });
+        eff_spec.network.mode = NetworkMode::Proxy;
+        eff_spec.network.allow.extend(opts.allow_rules.iter().cloned());
+        if !opts.secret_envs.is_empty() {
+            let allowed_hosts: Vec<String> = eff_spec
+                .network
+                .allow
+                .iter()
+                .map(|r| r.host.clone())
+                .collect();
+            if allowed_hosts.is_empty() {
+                return Err(Error::InvalidPolicy(
+                    "--secret requires at least one explicit --allow <host> (Zero-Exposure invariant)"
+                        .into(),
+                ));
+            }
+            for env_name in &opts.secret_envs {
+                eff_spec.credentials.push(CredentialBinding {
+                    env: env_name.trim().to_string(),
+                    from_host_env: None,
+                    from_host_json_file: None,
+                    hosts: allowed_hosts.clone(),
+                    paths: vec!["/*".into()],
+                    methods: vec![
+                        "GET".into(),
+                        "HEAD".into(),
+                        "POST".into(),
+                        "PUT".into(),
+                        "PATCH".into(),
+                        "DELETE".into(),
+                    ],
+                    placeholder_prefix: None,
+                    placeholder_format: PlaceholderFormat::Token,
+                });
+            }
+        }
+        let mut pol =
+            PreparedNetworkPolicy::from_spec(&eff_spec, |name| std::env::var(name).ok())?;
+        for (host, addr) in &overrides {
+            pol.proxy_config
+                .local_upstream_overrides
+                .insert(host.clone(), addr.clone());
+        }
+        spec_opt = Some(eff_spec);
+        policy_opt = Some(pol);
+    }
 
     // Resolve disk path + optional OCI runtime config (workspace branch, --disk, <IMAGE>, or spec.image).
     let mut workspace_store: Option<(HotStateStore, String)> = None;
@@ -608,6 +737,7 @@ pub(crate) fn combine_mounts(
                 host: resolved_host,
                 guest: m.guest.clone(),
                 mode: m.mode,
+                no_default_ignore: m.no_default_ignore,
             });
         }
     }

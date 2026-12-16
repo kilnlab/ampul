@@ -30,7 +30,8 @@ pub use mount::{
 pub use portfwd::{ActivePortForward, PortForwardGuard, merge_port_specs};
 pub use pty::{RawTermiosGuard, current_pty_size, exec_interactive, stdin_is_tty};
 pub use runner::{
-    PortForwardCallback, RunAuditBill, RunOptions, parse_upstream_override, run_sandbox,
+    PortForwardCallback, RunAuditBill, RunOptions, parse_allow_flag, parse_upstream_override,
+    run_sandbox,
 };
 pub use session::{
     WarmExecOptions, WarmExecResult, WarmSandboxSession, WarmSessionInfo, WarmSessionOptions,
