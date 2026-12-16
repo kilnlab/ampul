@@ -7,14 +7,20 @@ use std::time::Instant;
 use ampul_core::cow::cow_clone_file;
 use ampul_core::error::{Error, Result};
 use ampul_core::hot_store::HotStateStore;
-use ampul_core::spec::{MountSpec, NetworkMode, OciRuntimeConfig, PortSpec};
+use ampul_core::spec::{
+    CredentialBinding, EgressAllowRule, MountSpec, NetworkMode, NetworkSpec, OciRuntimeConfig,
+    PlaceholderFormat, PortSpec, ResourceSpec, SandboxSpec,
+};
 use ampul_core::types::{Arch, SecretName, SecretValue, scrub_secrets_counted};
 use ampul_hypervisor::{
     BackendKind, ChunkCallback, ExecRequest, HostVmSession, SandboxStartConfig, VsockMuxClient,
     exec_host_cancellable, start_host_session,
 };
 use ampul_image::runtime_assets::{ensure_initramfs, ensure_kernel};
-use ampul_netproxy::NetworkAuditSummary;
+use ampul_netproxy::{
+    AuditEventHook, NetworkAuditEntry, NetworkAuditSummary, PolicyApprovalHook,
+    PreparedNetworkPolicy,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::events::{ActiveSessionRecord, SessionRegistryGuard, materialize_guest_files};
@@ -34,6 +40,7 @@ static SESS_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Default)]
 pub struct WarmSessionOptions {
     pub spec_path: Option<PathBuf>,
+    pub spec_inline: Option<SandboxSpec>,
     pub image: Option<String>,
     pub disk_path: Option<PathBuf>,
     pub workspace: Option<PathBuf>,
@@ -50,8 +57,15 @@ pub struct WarmSessionOptions {
     pub mounts: Vec<MountSpec>,
     pub allow_sensitive_mounts: bool,
     pub ports: Vec<PortSpec>,
+    pub allow_rules: Vec<EgressAllowRule>,
+    pub secret_envs: Vec<String>,
+    /// Force `NetworkMode::Proxy` even when `allow_rules` is initially empty (enables
+    /// fail-closed default-deny + interactive egress approval popups).
+    pub force_proxy_mode: bool,
     pub upstream_overrides: BTreeMap<String, (String, u16)>,
     pub on_port_forward: Option<PortForwardCallback>,
+    pub on_audit_event: Option<AuditEventHook>,
+    pub on_policy_approval: Option<PolicyApprovalHook>,
 }
 
 /// Per-command execution options inside an already-running `WarmSandboxSession` (~5-10 ms latency).
@@ -130,7 +144,90 @@ impl WarmSandboxSession {
         for (k, v) in &opts.upstream_overrides {
             overrides.insert(k.clone(), v.clone());
         }
-        let (spec_opt, policy_opt) = load_spec_and_policy(opts.spec_path.as_deref(), &overrides)?;
+        let (mut spec_opt, mut policy_opt) = if let Some(ref inline_spec) = opts.spec_inline {
+            let mut pol =
+                PreparedNetworkPolicy::from_spec(inline_spec, |name| std::env::var(name).ok())?;
+            for (host, addr) in &overrides {
+                pol.proxy_config
+                    .local_upstream_overrides
+                    .insert(host.clone(), addr.clone());
+            }
+            (Some(inline_spec.clone()), Some(pol))
+        } else {
+            load_spec_and_policy(opts.spec_path.as_deref(), &overrides)?
+        };
+
+        if opts.force_proxy_mode || !opts.allow_rules.is_empty() || !opts.secret_envs.is_empty() {
+            let mut eff_spec = spec_opt.take().unwrap_or_else(|| SandboxSpec {
+                version: "2".into(),
+                name: Some("warm-session".into()),
+                image: opts
+                    .image
+                    .clone()
+                    .unwrap_or_else(|| "local:ext4".into()),
+                workdir: None,
+                user: None,
+                entrypoint: None,
+                cmd: None,
+                env: BTreeMap::new(),
+                env_from_host_json: BTreeMap::new(),
+                resources: ResourceSpec::default(),
+                network: NetworkSpec {
+                    mode: NetworkMode::Proxy,
+                    ..Default::default()
+                },
+                credentials: Vec::new(),
+                mounts: Vec::new(),
+                guest_files: Vec::new(),
+                ports: Vec::new(),
+                mixins: Vec::new(),
+                setup: Vec::new(),
+            });
+            eff_spec.network.mode = NetworkMode::Proxy;
+            eff_spec.network.allow.extend(opts.allow_rules.iter().cloned());
+            if !opts.secret_envs.is_empty() {
+                let allowed_hosts: Vec<String> = eff_spec
+                    .network
+                    .allow
+                    .iter()
+                    .map(|r| r.host.clone())
+                    .collect();
+                if allowed_hosts.is_empty() {
+                    return Err(Error::InvalidPolicy(
+                        "secret_envs require at least one explicit allow rule (Zero-Exposure invariant)"
+                            .into(),
+                    ));
+                }
+                for env_name in &opts.secret_envs {
+                    eff_spec.credentials.push(CredentialBinding {
+                        env: env_name.trim().to_string(),
+                        from_host_env: None,
+                        from_host_json_file: None,
+                        hosts: allowed_hosts.clone(),
+                        paths: vec!["/*".into()],
+                        methods: vec![
+                            "GET".into(),
+                            "HEAD".into(),
+                            "POST".into(),
+                            "PUT".into(),
+                            "PATCH".into(),
+                            "DELETE".into(),
+                        ],
+                        placeholder_prefix: None,
+                        placeholder_format: PlaceholderFormat::Token,
+                    });
+                }
+            }
+            let mut pol =
+                PreparedNetworkPolicy::from_spec(&eff_spec, |name| std::env::var(name).ok())?;
+            for (host, addr) in &overrides {
+                pol.proxy_config
+                    .local_upstream_overrides
+                    .insert(host.clone(), addr.clone());
+            }
+            spec_opt = Some(eff_spec);
+            policy_opt = Some(pol);
+        }
 
         let mut workspace_store: Option<(HotStateStore, String)> = None;
         let mut ephemeral_disk: Option<PathBuf> = None;
@@ -260,8 +357,19 @@ impl WarmSandboxSession {
             started_at_ms: now_ms(),
             events_path: String::new(),
         });
-        if let Some(ref g) = registry_guard {
-            net_proxy_cfg.on_audit_event = Some(g.audit_hook());
+        let reg_hook = registry_guard.as_ref().map(|g| g.audit_hook());
+        let user_hook = opts.on_audit_event.clone();
+        net_proxy_cfg.on_audit_event = match (reg_hook, user_hook) {
+            (Some(a), Some(b)) => Some(AuditEventHook(Arc::new(move |entry: &NetworkAuditEntry| {
+                (a.0)(entry);
+                (b.0)(entry);
+            }))),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        if let Some(ref approval_hook) = opts.on_policy_approval {
+            net_proxy_cfg.on_policy_approval = Some(approval_hook.clone());
         }
 
         let start_cfg = SandboxStartConfig {

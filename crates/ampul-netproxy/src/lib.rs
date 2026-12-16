@@ -11,7 +11,7 @@ use std::os::raw::c_int;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ampul_core::error::{Error, Result};
@@ -77,6 +77,48 @@ pub struct AuditEventHook(pub AuditEventCallback);
 impl fmt::Debug for AuditEventHook {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("AuditEventHook(..)")
+    }
+}
+
+/// Request metadata passed to a `PolicyApprovalHook` when a guest egress request
+/// does not match the static or session-dynamic allowlist.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyApprovalRequest {
+    pub host: String,
+    pub port: u16,
+    pub method: String,
+    pub path: String,
+    pub is_connect: bool,
+}
+
+/// Interactive decision returned by a `PolicyApprovalHook`.
+/// Security invariant: approvals ONLY open L7 egress passthrough — they NEVER widen
+/// `CredentialBinding` rules (real secrets remain locked to explicitly declared bindings).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum PolicyDecision {
+    /// Reject with HTTP 403 Forbidden (fail-closed default).
+    Deny,
+    /// Permit only this single request (or single CONNECT tunnel's initial request).
+    AllowOnce,
+    /// Permit all future requests to `host:port` for the lifetime of this proxy session.
+    AllowHost,
+    /// Append a custom `EgressAllowRule` to this proxy session's dynamic allowlist.
+    AllowRule { rule: EgressAllowRule },
+}
+
+/// Blocking callback invoked on a dedicated connection worker thread when an unlisted L7
+/// destination is requested by the guest.
+pub type PolicyApprovalCallback =
+    Arc<dyn Fn(&PolicyApprovalRequest) -> PolicyDecision + Send + Sync>;
+
+/// Wrapper providing `Debug` + `Clone` for an optional interactive policy approval hook.
+#[derive(Clone)]
+pub struct PolicyApprovalHook(pub PolicyApprovalCallback);
+
+impl fmt::Debug for PolicyApprovalHook {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PolicyApprovalHook(..)")
     }
 }
 
@@ -161,6 +203,9 @@ pub struct NetProxyConfig {
     pub io_timeout_secs: u64,
     /// Optional live audit callback invoked on each L3/L7/injection event.
     pub on_audit_event: Option<AuditEventHook>,
+    /// Optional interactive egress approval callback invoked when an L7 request misses the
+    /// static/dynamic allowlist. Never widens `CredentialBinding` rules.
+    pub on_policy_approval: Option<PolicyApprovalHook>,
     /// Optional local upstream overrides (`host -> (ip, port)`) for offline/adversarial testing.
     pub local_upstream_overrides: BTreeMap<String, (String, u16)>,
     /// Optional custom TLS root CA DER bytes for TLS-enabled local upstream overrides.
@@ -180,6 +225,7 @@ impl Default for NetProxyConfig {
             allow_tun_fake_ip: true,
             io_timeout_secs: DEFAULT_PROXY_IO_TIMEOUT_SECS,
             on_audit_event: None,
+            on_policy_approval: None,
             local_upstream_overrides: BTreeMap::new(),
             local_upstream_tls_ca_der: None,
         }
@@ -194,6 +240,7 @@ impl Default for NetProxyConfig {
 ///   random placeholders for host-only real secrets strictly on the outbound wire.
 pub struct ZeroExposureProxy {
     audit: Arc<Mutex<NetworkAuditSummary>>,
+    dynamic_allow_rules: Arc<RwLock<Vec<EgressAllowRule>>>,
     ca: Option<Arc<EphemeralCa>>,
     host_secrets: Arc<Mutex<BTreeMap<SecretName, SecretValue>>>,
     stop: Arc<AtomicBool>,
@@ -228,9 +275,11 @@ impl ZeroExposureProxy {
             }
         }
         let host_secrets = Arc::new(Mutex::new(host_secrets_map));
+        let dynamic_allow_rules = Arc::new(RwLock::new(Vec::new()));
 
         let shared = Arc::new(http::ProxySharedState {
             config,
+            dynamic_allow_rules: Arc::clone(&dynamic_allow_rules),
             audit: Arc::clone(&audit),
             ca: ca.clone(),
             host_secrets: Arc::clone(&host_secrets),
@@ -245,6 +294,7 @@ impl ZeroExposureProxy {
 
         Ok(Self {
             audit,
+            dynamic_allow_rules,
             ca,
             host_secrets,
             stop,
@@ -260,6 +310,22 @@ impl ZeroExposureProxy {
 
     pub fn audit_snapshot(&self) -> NetworkAuditSummary {
         self.audit.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    /// Dynamically append an L7 egress passthrough rule to this running proxy session.
+    /// Does not widen credential injection bindings.
+    pub fn add_allow_rule(&self, rule: EgressAllowRule) {
+        if let Ok(mut rules) = self.dynamic_allow_rules.write() {
+            rules.push(rule);
+        }
+    }
+
+    /// Snapshot all dynamically approved L7 egress rules for this session.
+    pub fn dynamic_allow_rules(&self) -> Vec<EgressAllowRule> {
+        self.dynamic_allow_rules
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
     }
 
     pub fn ca_cert_pem(&self) -> Option<&str> {

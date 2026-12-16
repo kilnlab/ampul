@@ -4,16 +4,20 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs}
 use std::os::fd::AsRawFd;
 use std::os::raw::c_int;
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+use ampul_core::spec::EgressAllowRule;
 use ampul_core::types::{SecretName, SecretValue, StreamingScrubber, scrub_secrets_counted};
 use base64::Engine as _;
 use flate2::read::GzDecoder;
 use rustls::pki_types::{CertificateDer, ServerName};
 
 use crate::cert::EphemeralCa;
-use crate::{AuditAction, NetProxyConfig, NetworkAuditEntry, NetworkAuditSummary, now_ms};
+use crate::{
+    AuditAction, NetProxyConfig, NetworkAuditEntry, NetworkAuditSummary, PolicyApprovalRequest,
+    PolicyDecision, now_ms,
+};
 
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -64,9 +68,84 @@ impl ProxySocket for rustls::StreamOwned<rustls::ClientConnection, TcpStream> {
 
 pub(crate) struct ProxySharedState {
     pub config: NetProxyConfig,
+    pub dynamic_allow_rules: Arc<RwLock<Vec<EgressAllowRule>>>,
     pub audit: Arc<Mutex<NetworkAuditSummary>>,
     pub ca: Option<Arc<EphemeralCa>>,
     pub host_secrets: Arc<Mutex<BTreeMap<SecretName, SecretValue>>>,
+}
+
+fn is_connect_allowed(state: &ProxySharedState, host: &str, port: u16) -> bool {
+    if state
+        .config
+        .allow_rules
+        .iter()
+        .any(|r| r.matches_host_and_port(host, Some(port)))
+    {
+        return true;
+    }
+    state
+        .dynamic_allow_rules
+        .read()
+        .map(|rules| {
+            rules
+                .iter()
+                .any(|r| r.matches_host_and_port(host, Some(port)))
+        })
+        .unwrap_or(false)
+}
+
+fn is_request_allowed(
+    state: &ProxySharedState,
+    host_with_port: &str,
+    method: &str,
+    origin_path: &str,
+) -> bool {
+    if state
+        .config
+        .allow_rules
+        .iter()
+        .any(|r| r.matches(host_with_port, method, origin_path))
+    {
+        return true;
+    }
+    state
+        .dynamic_allow_rules
+        .read()
+        .map(|rules| {
+            rules
+                .iter()
+                .any(|r| r.matches(host_with_port, method, origin_path))
+        })
+        .unwrap_or(false)
+}
+
+fn query_policy_approval(
+    state: &ProxySharedState,
+    req: PolicyApprovalRequest,
+) -> PolicyDecision {
+    let Some(hook) = state.config.on_policy_approval.as_ref() else {
+        return PolicyDecision::Deny;
+    };
+    let decision = (hook.0)(&req);
+    match &decision {
+        PolicyDecision::AllowHost => {
+            if let Ok(mut rules) = state.dynamic_allow_rules.write() {
+                rules.push(EgressAllowRule {
+                    host: req.host,
+                    paths: vec!["/*".into()],
+                    methods: vec!["*".into()],
+                    ports: vec![req.port],
+                });
+            }
+        }
+        PolicyDecision::AllowRule { rule } => {
+            if let Ok(mut rules) = state.dynamic_allow_rules.write() {
+                rules.push(rule.clone());
+            }
+        }
+        PolicyDecision::Deny | PolicyDecision::AllowOnce => {}
+    }
+    decision
 }
 
 struct ParsedHttpRequest {
@@ -89,7 +168,15 @@ pub(crate) fn handle_proxy_connection(mut stream: UnixStream, state: Arc<ProxySh
     if req.method.eq_ignore_ascii_case("CONNECT") {
         handle_connect_tunnel(stream, req, state);
     } else {
-        let _ = handle_single_http_request(&mut stream, req, &state, None, false);
+        let mut allow_once_credit = false;
+        let _ = handle_single_http_request(
+            &mut stream,
+            req,
+            &state,
+            None,
+            false,
+            &mut allow_once_credit,
+        );
     }
 }
 
@@ -99,27 +186,59 @@ fn handle_connect_tunnel(mut stream: UnixStream, req: ParsedHttpRequest, state: 
         return;
     };
 
-    // Enforce Host/Port allowlist BEFORE opening any tunnel or TLS handshake.
-    let host_allowed = state
-        .config
-        .allow_rules
-        .iter()
-        .any(|r| r.matches_host_and_port(&host, Some(port)));
-    if !host_allowed {
-        record_blocked_l7(
+    // Enforce Host/Port allowlist (plus optional interactive approval hook) BEFORE TLS handshake.
+    let mut tunnel_allow_once = false;
+    if !is_connect_allowed(&state, &host, port) {
+        let decision = query_policy_approval(
             &state,
-            &host,
-            "CONNECT",
-            &req.target,
-            "CONNECT host not allowlisted",
+            PolicyApprovalRequest {
+                host: host.clone(),
+                port,
+                method: "CONNECT".into(),
+                path: req.target.clone(),
+                is_connect: true,
+            },
         );
-        let _ = write_error_response(
-            &mut stream,
-            403,
-            "Forbidden",
-            "blocked by ampul zero-exposure policy (CONNECT host denied)",
-        );
-        return;
+        match decision {
+            PolicyDecision::AllowOnce => {
+                tunnel_allow_once = true;
+            }
+            PolicyDecision::AllowHost => {}
+            PolicyDecision::AllowRule { .. } => {
+                if !is_connect_allowed(&state, &host, port) {
+                    record_blocked_l7(
+                        &state,
+                        &host,
+                        "CONNECT",
+                        &req.target,
+                        "CONNECT host not allowlisted by approved rule",
+                    );
+                    let _ = write_error_response(
+                        &mut stream,
+                        403,
+                        "Forbidden",
+                        "blocked by ampul zero-exposure policy (CONNECT host denied)",
+                    );
+                    return;
+                }
+            }
+            PolicyDecision::Deny => {
+                record_blocked_l7(
+                    &state,
+                    &host,
+                    "CONNECT",
+                    &req.target,
+                    "CONNECT host not allowlisted",
+                );
+                let _ = write_error_response(
+                    &mut stream,
+                    403,
+                    "Forbidden",
+                    "blocked by ampul zero-exposure policy (CONNECT host denied)",
+                );
+                return;
+            }
+        }
     }
 
     let Some(ca) = state.ca.as_ref() else {
@@ -180,6 +299,7 @@ fn handle_connect_tunnel(mut stream: UnixStream, req: ParsedHttpRequest, state: 
             &state,
             Some((&host, port)),
             !client_wants_close,
+            &mut tunnel_allow_once,
         );
         if !keep_alive {
             break;
@@ -193,6 +313,7 @@ fn handle_single_http_request<S: ProxySocket>(
     state: &ProxySharedState,
     tls_tunnel_authority: Option<(&str, u16)>,
     allow_keep_alive: bool,
+    allow_once_credit: &mut bool,
 ) -> bool {
     let (host, port, origin_path) = match resolve_request_target(&req, tls_tunnel_authority) {
         Ok(v) => v,
@@ -207,11 +328,30 @@ fn handle_single_http_request<S: ProxySocket>(
     };
 
     let host_with_port = format!("{host}:{port}");
-    let allowed = state
-        .config
-        .allow_rules
-        .iter()
-        .any(|r| r.matches(&host_with_port, &req.method, &origin_path));
+    let mut allowed = is_request_allowed(state, &host_with_port, &req.method, &origin_path);
+    if !allowed && *allow_once_credit {
+        *allow_once_credit = false;
+        allowed = true;
+    }
+    if !allowed {
+        let decision = query_policy_approval(
+            state,
+            PolicyApprovalRequest {
+                host: host.clone(),
+                port,
+                method: req.method.clone(),
+                path: origin_path.clone(),
+                is_connect: false,
+            },
+        );
+        allowed = match decision {
+            PolicyDecision::AllowOnce | PolicyDecision::AllowHost => true,
+            PolicyDecision::AllowRule { .. } => {
+                is_request_allowed(state, &host_with_port, &req.method, &origin_path)
+            }
+            PolicyDecision::Deny => false,
+        };
+    }
     if !allowed {
         record_blocked_l7(
             state,
@@ -1903,6 +2043,7 @@ credentials:
 
         let shared = Arc::new(ProxySharedState {
             config: cfg,
+            dynamic_allow_rules: Arc::new(RwLock::new(Vec::new())),
             audit: Arc::new(Mutex::new(NetworkAuditSummary::default())),
             ca: None,
             host_secrets: Arc::new(Mutex::new(secrets)),
@@ -1997,6 +2138,7 @@ credentials:
 
         let shared = Arc::new(ProxySharedState {
             config: cfg,
+            dynamic_allow_rules: Arc::new(RwLock::new(Vec::new())),
             audit: Arc::new(Mutex::new(NetworkAuditSummary::default())),
             ca: Some(Arc::clone(&ca)),
             host_secrets: Arc::new(Mutex::new(BTreeMap::new())),
@@ -2049,6 +2191,128 @@ credentials:
 
         drop(tls);
         h.join().unwrap();
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn interactive_policy_approval_allow_once_allow_host_and_secret_isolation() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            // Serve 3 approved upstream requests (1 AllowOnce + 2 under AllowHost).
+            for idx in 1..=3 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut b = [0u8; 2048];
+                let n = s.read(&mut b).unwrap();
+                let req_str = String::from_utf8_lossy(&b[..n]);
+                assert!(
+                    !req_str.contains("sk-real-secret-never-leak"),
+                    "secret MUST NOT leak to dynamically approved host!"
+                );
+                let body = format!("ok-{idx}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).unwrap();
+            }
+        });
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        let mut cfg = NetProxyConfig {
+            mode: ampul_core::spec::NetworkMode::Proxy,
+            allow_rules: vec![],
+            credentials: vec![crate::ResolvedCredential {
+                binding: ampul_core::spec::CredentialBinding {
+                    env: "API_KEY".into(),
+                    from_host_env: None,
+                    from_host_json_file: None,
+                    hosts: vec!["api.official.test".into()],
+                    paths: vec!["/v1/*".into()],
+                    methods: vec!["POST".into()],
+                    placeholder_prefix: None,
+                    placeholder_format: ampul_core::spec::PlaceholderFormat::Token,
+                },
+                placeholder: "amp_tok_locked_placeholder".into(),
+                real_secret: SecretValue::new("sk-real-secret-never-leak"),
+                reload_source: crate::CredentialReloadSource::Static,
+            }],
+            io_timeout_secs: 5,
+            on_policy_approval: Some(crate::PolicyApprovalHook(Arc::new(move |req| {
+                let n = calls_hook.fetch_add(1, Ordering::SeqCst);
+                if req.host == "blocked.test" {
+                    PolicyDecision::Deny
+                } else if req.host == "once.test" && n == 1 {
+                    PolicyDecision::AllowOnce
+                } else if req.host == "host.test" {
+                    PolicyDecision::AllowHost
+                } else {
+                    PolicyDecision::Deny
+                }
+            }))),
+            ..Default::default()
+        };
+        cfg.local_upstream_overrides
+            .insert("once.test".into(), ("127.0.0.1".into(), port));
+        cfg.local_upstream_overrides
+            .insert("host.test".into(), ("127.0.0.1".into(), port));
+
+        let shared = Arc::new(ProxySharedState {
+            config: cfg,
+            dynamic_allow_rules: Arc::new(RwLock::new(Vec::new())),
+            audit: Arc::new(Mutex::new(NetworkAuditSummary::default())),
+            ca: None,
+            host_secrets: Arc::new(Mutex::new(BTreeMap::new())),
+        });
+
+        let send_req = |raw: &[u8]| -> String {
+            let (mut client, worker) = UnixStream::pair().unwrap();
+            let st = Arc::clone(&shared);
+            let h = std::thread::spawn(move || handle_proxy_connection(worker, st));
+            client.write_all(raw).unwrap();
+            client.flush().unwrap();
+            let mut buf = Vec::new();
+            let _ = client.read_to_end(&mut buf);
+            h.join().unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+
+        // 1. Denied host -> 403
+        let r_deny = send_req(b"GET http://blocked.test/a HTTP/1.1\r\nHost: blocked.test\r\n\r\n");
+        assert!(r_deny.contains("403 Forbidden"), "got: {r_deny}");
+
+        // 2. AllowOnce -> first succeeds, second prompts again and denies
+        let r_once1 = send_req(b"GET http://once.test/1 HTTP/1.1\r\nHost: once.test\r\n\r\n");
+        assert!(r_once1.contains("200 OK") && r_once1.contains("ok-1"), "got: {r_once1}");
+        let r_once2 = send_req(b"GET http://once.test/2 HTTP/1.1\r\nHost: once.test\r\n\r\n");
+        assert!(r_once2.contains("403 Forbidden"), "got: {r_once2}");
+
+        // 3. AllowHost -> first prompts and caches dynamic rule; second succeeds WITHOUT re-prompting!
+        let before_host_calls = calls.load(Ordering::SeqCst);
+        let r_host1 = send_req(b"GET http://host.test/a HTTP/1.1\r\nHost: host.test\r\n\r\n");
+        assert!(r_host1.contains("200 OK") && r_host1.contains("ok-2"), "got: {r_host1}");
+        let r_host2 = send_req(b"GET http://host.test/b HTTP/1.1\r\nHost: host.test\r\n\r\n");
+        assert!(r_host2.contains("200 OK") && r_host2.contains("ok-3"), "got: {r_host2}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            before_host_calls + 1,
+            "AllowHost must cache dynamic rule and avoid re-prompting"
+        );
+
+        // 4. Security invariant: even on dynamically approved host.test, sending a locked
+        // credential placeholder MUST still be blocked with 403!
+        let r_exfil = send_req(
+            b"GET http://host.test/steal HTTP/1.1\r\nHost: host.test\r\nAuthorization: Bearer amp_tok_locked_placeholder\r\n\r\n",
+        );
+        assert!(
+            r_exfil.contains("403 Forbidden"),
+            "credential exfil to dynamically approved host must be blocked! got: {r_exfil}"
+        );
+
         srv.join().unwrap();
     }
 }

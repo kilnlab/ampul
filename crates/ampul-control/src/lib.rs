@@ -1,3 +1,4 @@
+pub mod daemon;
 pub mod events;
 pub mod mcp;
 pub mod mount;
@@ -17,6 +18,11 @@ use ampul_hypervisor::{BackendKind, SandboxStartConfig};
 use ampul_netproxy::PreparedNetworkPolicy;
 use serde::{Deserialize, Serialize};
 
+pub use daemon::{
+    AgentPreset, DaemonEvent, DaemonHandle, DaemonOptions, DaemonReadyInfo, PendingApprovalInfo,
+    PresetQuickAction, RaceBranchResult, RaceRecord, SessionDetail, SessionSummary,
+    SessionTurnRecord, run_daemon_blocking, start_daemon,
+};
 pub use events::{
     ActiveSessionRecord, SessionEvent, SessionRegistryGuard, list_active_sessions,
     materialize_guest_files, render_guest_file_template,

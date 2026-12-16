@@ -198,6 +198,7 @@ impl McpServer {
             ports,
             upstream_overrides,
             on_port_forward: None,
+            ..Default::default()
         };
         let sess = WarmSandboxSession::start(&opts)?;
         let info = sess.info().clone();

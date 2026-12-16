@@ -5,12 +5,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ampul_control::{
-    ActivePortForward, ApplyOptions, FanoutOptions, PromoteOptions, RunOptions,
+    ActivePortForward, ApplyOptions, DaemonOptions, FanoutOptions, PromoteOptions, RunOptions,
     SnapshotSaveOptions, TemplateBuildOptions, apply_ext4_to_host, build_template,
     diff_ext4_vs_ext4, diff_ext4_vs_host, list_active_sessions, load_audit_summary,
     parse_allow_flag, parse_upstream_override, parse_volume_flag, promote_branch,
-    resolve_disk_source, run_fanout, run_mcp_stdio_server, run_sandbox, save_live_snapshot_bundle,
-    split_command_tokens, stdin_is_tty,
+    resolve_disk_source, run_daemon_blocking, run_fanout, run_mcp_stdio_server, run_sandbox,
+    save_live_snapshot_bundle, split_command_tokens, stdin_is_tty,
 };
 use ampul_core::hot_store::HotStateStore;
 use ampul_core::proto::StreamKind;
@@ -473,6 +473,21 @@ enum Commands {
         /// Optional directory for snapshots/fan-outs created during this MCP session.
         #[arg(long)]
         state_dir: Option<PathBuf>,
+    },
+    /// Start local Zero-Exposure HTTP + SSE multi-session control-plane daemon (for desktop agent suites like ampul-desk).
+    Serve {
+        /// Loopback TCP port (`127.0.0.1:<port>`, pass `0` for OS-assigned ephemeral port).
+        #[arg(long, default_value_t = 17830)]
+        port: u16,
+        /// Optional explicit Bearer auth token (defaults to a fresh 256-bit CSPRNG token).
+        #[arg(long)]
+        token: Option<String>,
+        /// Timeout in seconds for interactive egress approval prompts before failing closed.
+        #[arg(long, default_value_t = 60)]
+        approval_timeout_secs: u64,
+        /// Print a single machine-readable JSON readiness line to stdout upon binding.
+        #[arg(long)]
+        json_ready: bool,
     },
 }
 
@@ -1249,6 +1264,43 @@ fn run(cli: Cli) -> ampul_core::Result<i32> {
         Commands::Mcp { state_dir } => {
             run_mcp_stdio_server(state_dir)?;
         }
+        Commands::Serve {
+            port,
+            token,
+            approval_timeout_secs,
+            json_ready,
+        } => {
+            CANCEL_SIGNAL.store(false, Ordering::SeqCst);
+            unsafe {
+                libc::signal(libc::SIGINT, handle_cancel_signal as usize);
+                libc::signal(libc::SIGTERM, handle_cancel_signal as usize);
+            }
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_poll = Arc::clone(&stop);
+            let _sig_bridge = std::thread::Builder::new()
+                .name("ampul-serve-sig".into())
+                .spawn(move || {
+                    while !stop_poll.load(Ordering::SeqCst) {
+                        if CANCEL_SIGNAL.load(Ordering::SeqCst) {
+                            stop_poll.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                });
+            let res = run_daemon_blocking(
+                DaemonOptions {
+                    port,
+                    token,
+                    approval_timeout_secs,
+                    json_ready: json_ready || cli.json,
+                    write_state_file: true,
+                },
+                Arc::clone(&stop),
+            );
+            stop.store(true, Ordering::SeqCst);
+            res?;
+        }
     }
     Ok(0)
 }
@@ -1706,5 +1758,6 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["ampul", "gc", "--all", "--dry-run"]).is_ok());
         assert!(Cli::try_parse_from(["ampul", "session", "ls"]).is_ok());
+        assert!(Cli::try_parse_from(["ampul", "serve", "--port", "0", "--json-ready"]).is_ok());
     }
 }
