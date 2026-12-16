@@ -23,6 +23,7 @@ use ampul_netproxy::{
     AuditAction, AuditEventHook, NetworkAuditEntry, NetworkAuditSummary, PolicyApprovalHook,
     PolicyApprovalRequest, PolicyDecision,
 };
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::diagnose_host;
@@ -93,6 +94,8 @@ pub struct AgentPreset {
     pub ram_mib: u32,
     pub default_allow: Vec<String>,
     pub default_secrets: Vec<String>,
+    #[serde(default)]
+    pub default_ports: Vec<String>,
     pub interactive_approval: bool,
     pub supports_codex_oauth: bool,
     pub codex_oauth_available: bool,
@@ -1173,6 +1176,7 @@ fn api_presets() -> ApiResult {
             ram_mib: 1024,
             default_allow: vec!["chatgpt.com".into(), "api.openai.com".into()],
             default_secrets: vec![],
+            default_ports: vec![],
             interactive_approval: true,
             supports_codex_oauth: true,
             codex_oauth_available,
@@ -1200,6 +1204,52 @@ fn api_presets() -> ApiResult {
             ],
         },
         AgentPreset {
+            id: "browser-agent".into(),
+            category: "office".into(),
+            title: "Browser Agent · Headless Chromium + CDP".into(),
+            subtitle: "硬件隔离浏览器 · 网页截图/DOM 调研 · Playwright CDP".into(),
+            description: "在独立 Linux MicroVM 中运行 Headless Chromium（自动信任 ampul 临时代理 CA），支持通过 AF_VSOCK 端口转发暴露 CDP 给 Playwright/Puppeteer，每次访问未知网站均走实时外联弹窗审批。".into(),
+            image: "browser-agent:v1".into(),
+            image_cached: has_cached_tag(&images, "browser-agent:v1"),
+            vcpus: 2,
+            ram_mib: 1024,
+            default_allow: vec![],
+            default_secrets: vec![],
+            default_ports: vec!["19222:9222".into()],
+            interactive_approval: true,
+            supports_codex_oauth: false,
+            codex_oauth_available: false,
+            quick_actions: vec![
+                PresetQuickAction {
+                    id: "browser-inspect-example".into(),
+                    label: "渲染并截图 example.com（触发审批 + 生成 PNG/MD）".into(),
+                    description: "使用隔离 Chromium 访问 https://example.com，实时弹窗审批后输出 /work/page_screenshot.png 与 /work/page_report.md".into(),
+                    command: vec![
+                        "ampul-browser".into(),
+                        "inspect".into(),
+                        "https://example.com".into(),
+                        "/work".into(),
+                    ],
+                },
+                PresetQuickAction {
+                    id: "browser-version".into(),
+                    label: "检查 Chromium 与代理 CA 环境".into(),
+                    description: "确认隔离 Chromium 版本及零暴露代理配置".into(),
+                    command: vec![
+                        "sh".into(),
+                        "-lc".into(),
+                        "ampul-browser version && echo \"HTTP_PROXY=$HTTP_PROXY\" && ls -la /etc/ssl/certs/ampul-proxy-ca.pem".into(),
+                    ],
+                },
+                PresetQuickAction {
+                    id: "browser-cdp".into(),
+                    label: "启动 CDP 服务（宿主机 127.0.0.1:19222 可连接）".into(),
+                    description: "在 MicroVM 内启动 Headless Chromium CDP（按中断按钮可停止）".into(),
+                    command: vec!["ampul-browser".into(), "cdp".into(), "9222".into()],
+                },
+            ],
+        },
+        AgentPreset {
             id: "python-analyst".into(),
             category: "office".into(),
             title: "Python 数据与报告分析师".into(),
@@ -1211,6 +1261,7 @@ fn api_presets() -> ApiResult {
             ram_mib: 512,
             default_allow: vec![],
             default_secrets: vec![],
+            default_ports: vec![],
             interactive_approval: true,
             supports_codex_oauth: false,
             codex_oauth_available: false,
@@ -1249,6 +1300,7 @@ fn api_presets() -> ApiResult {
             ram_mib: 256,
             default_allow: vec![],
             default_secrets: vec![],
+            default_ports: vec![],
             interactive_approval: true,
             supports_codex_oauth: false,
             codex_oauth_available: false,
@@ -1287,6 +1339,7 @@ fn api_presets() -> ApiResult {
             ram_mib: 512,
             default_allow: vec![],
             default_secrets: vec![],
+            default_ports: vec![],
             interactive_approval: true,
             supports_codex_oauth: false,
             codex_oauth_available: false,
@@ -1315,6 +1368,7 @@ fn api_presets() -> ApiResult {
             ram_mib: 256,
             default_allow: vec![],
             default_secrets: vec![],
+            default_ports: vec![],
             interactive_approval: true,
             supports_codex_oauth: false,
             codex_oauth_available: false,
@@ -1948,17 +2002,62 @@ fn api_read_file(id: &str, req: &HttpRequest, state: &DaemonState) -> ApiResult 
         return Err((409, "session is closed".into()));
     };
     let bytes = vm.read_file(path).map_err(|e| (500, e.to_string()))?;
-    let utf8 = std::str::from_utf8(&bytes).is_ok();
-    let content = String::from_utf8_lossy(&bytes).into_owned();
-    Ok((
-        200,
-        serde_json::json!({
-            "path": path,
-            "size": bytes.len(),
-            "utf8": utf8,
-            "content": content,
-        }),
-    ))
+    let mime = guess_mime_from_path(path);
+    let is_binary_media = mime.starts_with("image/") || mime == "application/pdf";
+    let utf8 = !is_binary_media && std::str::from_utf8(&bytes).is_ok();
+    if utf8 {
+        let content = String::from_utf8(bytes.clone()).unwrap_or_default();
+        Ok((
+            200,
+            serde_json::json!({
+                "path": path,
+                "size": bytes.len(),
+                "utf8": true,
+                "encoding": "utf8",
+                "mime": mime,
+                "content": content,
+            }),
+        ))
+    } else {
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        Ok((
+            200,
+            serde_json::json!({
+                "path": path,
+                "size": bytes.len(),
+                "utf8": false,
+                "encoding": "base64",
+                "mime": mime,
+                "content": "",
+                "content_base64": b64,
+            }),
+        ))
+    }
+}
+
+fn guess_mime_from_path(path: &str) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".html") || lower.ends_with(".htm") {
+        "text/html"
+    } else if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        "text/markdown"
+    } else if lower.ends_with(".json") {
+        "application/json"
+    } else if lower.ends_with(".csv") {
+        "text/csv"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else {
+        "text/plain"
+    }
 }
 
 #[derive(Deserialize)]

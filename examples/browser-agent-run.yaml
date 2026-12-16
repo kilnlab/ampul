@@ -1,0 +1,35 @@
+# Zero-Exposure runtime policy for the Headless Chromium + CDP Browser Agent.
+#
+# All browser HTTP/HTTPS traffic is forced through ampul's north-boundary proxy
+# (with NSS trusting ampul's ephemeral CA automatically inside `ampul-browser`).
+# Private IPs, localhost host services, and cloud metadata (169.254.169.254)
+# remain hard-blocked at L3.
+#
+# Example — inspect & screenshot a page into ./out:
+#   ampul run --spec examples/browser-agent-run.yaml -v ./out:/work -- \
+#     ampul-browser inspect https://example.com /work
+#
+# Example — expose CDP on localhost:19222 for Playwright / Puppeteer:
+#   ampul run --spec examples/browser-agent-run.yaml -p 19222:9222 -- \
+#     ampul-browser cdp 9222
+
+version: "2"
+name: browser-agent-run
+image: browser-agent:v1
+workdir: /work
+
+resources:
+  vcpus: 2
+  ram_mib: 1024
+
+ports:
+  - host: 19222
+    guest: 9222
+
+network:
+  mode: proxy
+  block_private_ips: true
+  allow:
+    - host: example.com
+      paths: ["/*"]
+      methods: ["GET", "HEAD"]

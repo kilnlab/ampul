@@ -1,0 +1,321 @@
+# Declarative ampul template spec for a Zero-Exposure Headless Chromium + CDP Browser Agent.
+#
+# Based on official multi-arch `chromedp/headless-shell:latest` (linux/arm64 + linux/amd64)
+# plus `libnss3-tools` (NSS proxy CA trust) and `python3` (zero-dep CDP WebSocket driver).
+#
+# Build once (~15s after base image pull):
+#   ampul template build --spec examples/browser-agent-template.yaml --allow-root-setup
+#
+# Run isolated JS-rendered inspection & PNG screenshot into ./out:
+#   ampul run --spec examples/browser-agent-run.yaml -v ./out:/work -- \
+#     ampul-browser inspect https://example.com /work
+#
+# Expose CDP on localhost:19222 for Playwright / Puppeteer:
+#   ampul run --spec examples/browser-agent-run.yaml -p 19222:9222 -- \
+#     ampul-browser cdp 9222
+
+version: "2"
+name: browser-agent:v1
+image: chromedp/headless-shell:latest
+workdir: /work
+
+resources:
+  vcpus: 4
+  ram_mib: 1024
+  disk_mib: 2048
+
+network:
+  mode: proxy
+  allow:
+    - host: "deb.debian.org"
+      paths: ["/*"]
+      methods: ["GET", "HEAD"]
+    - host: "security.debian.org"
+      paths: ["/*"]
+      methods: ["GET", "HEAD"]
+
+setup:
+  - "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libnss3-tools python3 && rm -rf /var/lib/apt/lists/*"
+  - |
+    cat << 'EOF' > /usr/local/bin/ampul-browser
+    #!/usr/bin/env python3
+    """Zero-Exposure Headless Chromium + native CDP driver for ampul MicroVMs."""
+    import base64
+    import hashlib
+    import json
+    import os
+    import socket
+    import struct
+    import subprocess
+    import sys
+    import time
+    import urllib.parse
+    import urllib.request
+
+    CHROME = "/headless-shell/headless-shell"
+    CA_PEM = os.environ.get("SSL_CERT_FILE", "/etc/ssl/certs/ampul-proxy-ca.pem")
+
+    def ensure_home():
+        home = os.environ.get("HOME", "")
+        if not home or home == "/" or not os.access(home, os.W_OK):
+            home = "/tmp/ampul-browser-home"
+            os.environ["HOME"] = home
+        os.makedirs(os.path.join(home, ".cache", "fontconfig"), exist_ok=True)
+        os.makedirs(os.path.join(home, ".pki", "nssdb"), exist_ok=True)
+        return home
+
+    def install_proxy_ca():
+        home = ensure_home()
+        if not os.path.isfile(CA_PEM):
+            return
+        nss = os.path.join(home, ".pki", "nssdb")
+        if not os.path.isfile(os.path.join(nss, "cert9.db")):
+            subprocess.run(["certutil", "-d", f"sql:{nss}", "-N", "--empty-password"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(["certutil", "-d", f"sql:{nss}", "-D", "-n", "ampul-proxy-ca"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+        subprocess.run(["certutil", "-d", f"sql:{nss}", "-A", "-t", "C,,", "-n", "ampul-proxy-ca", "-i", CA_PEM],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+
+    def chrome_flags(port):
+        flags = [
+            CHROME,
+            "--no-sandbox",
+            "--disable-dev-shm-usage",
+            "--use-gl=angle",
+            "--use-angle=swiftshader",
+            "--disable-background-networking",
+            "--no-first-run",
+            "--window-size=1280,800",
+            f"--remote-debugging-port={port}",
+            "--remote-allow-origins=*",
+        ]
+        proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY")
+        if proxy:
+            flags.append(f"--proxy-server={proxy}")
+        return flags
+
+    class MiniCdpClient:
+        """Minimal zero-dependency RFC 6455 WebSocket client for loopback CDP."""
+        def __init__(self, ws_url, timeout=45):
+            parsed = urllib.parse.urlparse(ws_url)
+            host = parsed.hostname or "127.0.0.1"
+            port = parsed.port or 9222
+            path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+            self.sock = socket.create_connection((host, port), timeout=timeout)
+            self.sock.settimeout(timeout)
+            key = base64.b64encode(os.urandom(16)).decode()
+            req = (
+                f"GET {path} HTTP/1.1\r\n"
+                f"Host: {host}:{port}\r\n"
+                f"Upgrade: websocket\r\n"
+                f"Connection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\n"
+                f"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            self.sock.sendall(req.encode())
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                chunk = self.sock.recv(4096)
+                if not chunk:
+                    raise RuntimeError("CDP handshake EOF")
+                buf += chunk
+            hdr, self.rem = buf.split(b"\r\n\r\n", 1)
+            if b"101 " not in hdr.split(b"\r\n", 1)[0]:
+                raise RuntimeError(f"CDP WebSocket rejected: {hdr.decode('utf-8', 'replace')}")
+            self.seq = 0
+
+        def _recv_exact(self, n):
+            while len(self.rem) < n:
+                chunk = self.sock.recv(max(4096, n - len(self.rem)))
+                if not chunk:
+                    raise RuntimeError("CDP socket EOF")
+                self.rem += chunk
+            out, self.rem = self.rem[:n], self.rem[n:]
+            return out
+
+        def _send_text(self, text):
+            payload = text.encode("utf-8")
+            mask = os.urandom(4)
+            header = bytearray([0x81])
+            length = len(payload)
+            if length < 126:
+                header.append(0x80 | length)
+            elif length < 65536:
+                header.append(0x80 | 126)
+                header.extend(struct.pack("!H", length))
+            else:
+                header.append(0x80 | 127)
+                header.extend(struct.pack("!Q", length))
+            header.extend(mask)
+            masked = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+            self.sock.sendall(bytes(header) + masked)
+
+        def recv_json(self):
+            while True:
+                b1, b2 = self._recv_exact(2)
+                opcode = b1 & 0x0F
+                masked = (b2 & 0x80) != 0
+                length = b2 & 0x7F
+                if length == 126:
+                    length = struct.unpack("!H", self._recv_exact(2))[0]
+                elif length == 127:
+                    length = struct.unpack("!Q", self._recv_exact(8))[0]
+                mask = self._recv_exact(4) if masked else None
+                data = self._recv_exact(length)
+                if mask:
+                    data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+                if opcode == 0x8:
+                    raise RuntimeError("CDP closed")
+                if opcode == 0x9:  # ping -> pong
+                    self.sock.sendall(bytes([0x8A, 0x80]) + os.urandom(4))
+                    continue
+                if opcode in (0x1, 0x2):
+                    return json.loads(data.decode("utf-8", "replace"))
+
+        def call(self, method, params=None):
+            self.seq += 1
+            cid = self.seq
+            self._send_text(json.dumps({"id": cid, "method": method, "params": params or {}}))
+            while True:
+                msg = self.recv_json()
+                if msg.get("id") == cid:
+                    if "error" in msg:
+                        raise RuntimeError(f"CDP {method} error: {msg['error']}")
+                    return msg.get("result", {})
+
+        def wait_event(self, event_name, timeout=30):
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                self.sock.settimeout(max(0.5, deadline - time.time()))
+                try:
+                    msg = self.recv_json()
+                except socket.timeout:
+                    return False
+                if msg.get("method") == event_name:
+                    return True
+            return False
+
+        def close(self):
+            try:
+                self.sock.close()
+            except Exception:
+                pass
+
+    def open_cdp_session(port=9229):
+        install_proxy_ca()
+        proc = subprocess.Popen(
+            chrome_flags(port) + ["about:blank"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        ws_url = None
+        for _ in range(80):
+            try:
+                with opener.open(f"http://127.0.0.1:{port}/json/list", timeout=1) as r:
+                    pages = json.loads(r.read().decode())
+                    for p in pages:
+                        if p.get("type") == "page" and p.get("webSocketDebuggerUrl"):
+                            ws_url = p["webSocketDebuggerUrl"]
+                            break
+                    if ws_url:
+                        break
+            except Exception:
+                time.sleep(0.1)
+        if not ws_url:
+            proc.kill()
+            raise RuntimeError("headless-shell CDP failed to become ready")
+        return proc, MiniCdpClient(ws_url, timeout=65)
+
+    def run_navigate_and_capture(url, png_path=None, md_path=None):
+        proc, cdp = open_cdp_session()
+        try:
+            cdp.call("Page.enable")
+            cdp.call("Runtime.enable")
+            cdp.call("Emulation.setDeviceMetricsOverride", {
+                "width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": False
+            })
+            nav = cdp.call("Page.navigate", {"url": url})
+            if nav.get("errorText"):
+                raise RuntimeError(f"navigation failed: {nav['errorText']}")
+            cdp.wait_event("Page.loadEventFired", timeout=45)
+            time.sleep(0.35)
+
+            eval_res = cdp.call("Runtime.evaluate", {
+                "expression": "JSON.stringify({title: document.title || '', url: location.href, text: (document.body ? document.body.innerText : '').slice(0, 2500), links: Array.from(document.querySelectorAll('a[href]')).map(a => a.href).filter(u => /^https?:/.test(u)).slice(0, 20)})",
+                "returnByValue": True,
+            })
+            info = json.loads(eval_res.get("result", {}).get("value", "{}"))
+
+            shot_bytes = 0
+            if png_path:
+                os.makedirs(os.path.dirname(png_path) or ".", exist_ok=True)
+                shot = cdp.call("Page.captureScreenshot", {"format": "png"})
+                raw = base64.b64decode(shot["data"])
+                with open(png_path, "wb") as f:
+                    f.write(raw)
+                shot_bytes = len(raw)
+
+            if md_path:
+                os.makedirs(os.path.dirname(md_path) or ".", exist_ok=True)
+                title = info.get("title") or "(no title)"
+                lines = [
+                    f"# Browser Inspection Report: {title}",
+                    "",
+                    f"- **URL**: `{info.get('url', url)}`",
+                    f"- **Screenshot**: `{os.path.basename(png_path)}` ({shot_bytes} bytes)" if png_path else "",
+                    "",
+                    "## Visible Text Excerpt",
+                    "",
+                    info.get("text") or "(empty page)",
+                ]
+                links = info.get("links") or []
+                if links:
+                    lines += ["", "## Extracted Links"] + [f"- {u}" for u in dict.fromkeys(links)]
+                report = "\n".join(line for line in lines if line is not None) + "\n"
+                with open(md_path, "w", encoding="utf-8") as f:
+                    f.write(report)
+                print(report)
+            elif png_path:
+                print(f"SAVED_SCREENSHOT {png_path} ({shot_bytes} bytes)")
+        finally:
+            cdp.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+    def main():
+        if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help"):
+            print("Usage:\n  ampul-browser version\n  ampul-browser screenshot <url> [out.png]\n  ampul-browser inspect <url> [out_dir]\n  ampul-browser cdp [port]")
+            return
+        sub = sys.argv[1]
+        if sub == "version":
+            subprocess.run([CHROME, "--version"], check=True)
+        elif sub == "screenshot":
+            url = sys.argv[2]
+            out_png = sys.argv[3] if len(sys.argv) > 3 else "/work/page_screenshot.png"
+            run_navigate_and_capture(url, png_path=out_png)
+        elif sub == "inspect":
+            url = sys.argv[2]
+            out_dir = sys.argv[3] if len(sys.argv) > 3 else "/work"
+            run_navigate_and_capture(
+                url,
+                png_path=os.path.join(out_dir, "page_screenshot.png"),
+                md_path=os.path.join(out_dir, "page_report.md"),
+            )
+        elif sub == "cdp":
+            port = sys.argv[2] if len(sys.argv) > 2 else "9222"
+            install_proxy_ca()
+            print(f"Starting Headless Chromium CDP on 127.0.0.1:{port} (forward via -p 19222:{port})", flush=True)
+            os.execv(CHROME, chrome_flags(port) + ["about:blank"])
+        else:
+            sys.exit(f"unknown subcommand: {sub}")
+
+    if __name__ == "__main__":
+        main()
+    EOF
+    chmod 0755 /usr/local/bin/ampul-browser
+  - "mkdir -p /work && ampul-browser version"

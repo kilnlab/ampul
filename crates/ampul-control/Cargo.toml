@@ -11,6 +11,7 @@ ampul-core.workspace = true
 ampul-hypervisor.workspace = true
 ampul-image.workspace = true
 ampul-netproxy.workspace = true
+base64.workspace = true
 blake3.workspace = true
 libc.workspace = true
 serde.workspace = true

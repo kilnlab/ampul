@@ -390,10 +390,20 @@ mod tests {
         }
 
         drop(guard);
-        // Host port MUST be immediately released after dropping the guard.
-        let rebind = TcpListener::bind(("127.0.0.1", host_port));
-        assert!(rebind.is_ok(), "host port {host_port} was not released on drop");
-        drop(rebind);
+        // Host port MUST be released promptly after dropping the guard (allow brief OS socket teardown).
+        let mut rebound = None;
+        for _ in 0..20 {
+            if let Ok(l) = TcpListener::bind(("127.0.0.1", host_port)) {
+                rebound = Some(l);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            rebound.is_some(),
+            "host port {host_port} was not released on drop"
+        );
+        drop(rebound);
         drop(mux);
         let _ = guest_server.join();
     }

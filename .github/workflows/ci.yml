@@ -66,3 +66,18 @@ jobs:
           ./target/release/ampul --version
           ./target/release/ampul --json doctor
           python3 -m py_compile sdks/python/ampul.py examples/agent_tree_search.py
+
+  linux-kvm:
+    name: Real-Hardware Linux KVM Gate (Firecracker)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify /dev/kvm availability and run Firecracker Slice 1 + Slice 2 + CLI gates
+        shell: bash
+        run: |
+          chmod +x scripts/verify-linux-kvm.sh
+          ./scripts/verify-linux-kvm.sh

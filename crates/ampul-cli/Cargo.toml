@@ -4,7 +4,9 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "ampul v2 CLI — Zero-Trust, Branchable MicroVM Sandbox for AI Agents"
+repository.workspace = true
+homepage.workspace = true
+description = "ampul CLI — Zero-Trust, Branchable MicroVM Sandbox for AI Agents"
 
 [[bin]]
 name = "ampul"

@@ -1260,10 +1260,7 @@ impl IncrementalDechunker {
     fn push(&mut self, incoming: &[u8]) -> Vec<u8> {
         self.buf.extend_from_slice(incoming);
         let mut out = Vec::new();
-        loop {
-            let Some(crlf) = self.buf.windows(2).position(|w| w == b"\r\n") else {
-                break;
-            };
+        while let Some(crlf) = self.buf.windows(2).position(|w| w == b"\r\n") {
             let size_str = String::from_utf8_lossy(&self.buf[..crlf]);
             let hex_part = size_str.trim().split(';').next().unwrap_or("").trim();
             let Ok(chunk_len) = usize::from_str_radix(hex_part, 16) else {
