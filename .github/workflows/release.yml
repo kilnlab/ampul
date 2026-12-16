@@ -17,30 +17,47 @@ jobs:
         include:
           - os: macos-latest
             target: aarch64-apple-darwin
+            init_target: aarch64-unknown-linux-musl
+            linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
             archive: ampul-aarch64-apple-darwin.tar.gz
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            init_target: x86_64-unknown-linux-musl
+            linker_env: CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER
             archive: ampul-x86_64-unknown-linux-gnu.tar.gz
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            init_target: aarch64-unknown-linux-musl
+            linker_env: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER
             archive: ampul-aarch64-unknown-linux-gnu.tar.gz
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.target }},${{ matrix.init_target }}
       - uses: Swatinem/rust-cache@v2
-      - name: Build release binary
+      - name: Build static musl ampul-init for embedding
+        shell: bash
+        run: |
+          SYSROOT="$(rustc --print sysroot)"
+          LLD="$(find "$SYSROOT/lib/rustlib" -name rust-lld -type f | head -n 1)"
+          export ${{ matrix.linker_env }}="$LLD"
+          export RUSTFLAGS="-C linker-flavor=ld.lld -C target-feature=+crt-static"
+          cargo build -p ampul-init --profile release-init --target ${{ matrix.init_target }}
+      - name: Build standalone release binary
+        env:
+          AMPUL_EMBED_INIT_BIN: target/${{ matrix.init_target }}/release-init/ampul-init
         run: cargo build --release --target ${{ matrix.target }} --bin ampul
-      - name: Sign macOS Apple Silicon binary with hypervisor entitlement
+      - name: Sign macOS Apple Silicon binary with Virtualization.framework entitlement
         if: runner.os == 'macOS'
         run: ./scripts/sign-macos.sh target/${{ matrix.target }}/release/ampul
       - name: Package release archive
         run: |
-          mkdir -p dist
+          mkdir -p dist/examples
           cp target/${{ matrix.target }}/release/ampul dist/ampul
-          cp LICENSE LICENSE-APACHE LICENSE-MIT README.md entitlements.plist dist/
+          cp LICENSE LICENSE-APACHE LICENSE-MIT README.md SECURITY.md entitlements.plist dist/
+          cp examples/*.yaml dist/examples/ 2>/dev/null || true
           tar -czf ${{ matrix.archive }} -C dist .
           if command -v sha256sum >/dev/null 2>&1; then
             sha256sum ${{ matrix.archive }} > ${{ matrix.archive }}.sha256

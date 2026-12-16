@@ -1,0 +1,52 @@
+# Declarative Zero-Exposure Mode-B spec for running Claude Code (`--dangerously-skip-permissions`)
+# inside an isolated ampul MicroVM using an Anthropic API key kept strictly on the host.
+#
+# Build template once (requires `node:22-alpine` pulled automatically):
+#   ampul template build --spec examples/claude-code-yolo.yaml -t claude-yolo:v1 --allow-root-setup
+#
+# Run Claude Code in hardware-isolated YOLO mode (host ANTHROPIC_API_KEY never enters guest RAM/disk):
+#   export ANTHROPIC_API_KEY="sk-ant-..."
+#   ampul run --spec examples/claude-code-yolo.yaml --review -v ./my-repo:/work -- \
+#     claude -p --dangerously-skip-permissions "Fix the failing unit tests and verify"
+
+version: "2"
+name: claude-yolo:v1
+image: node:22-alpine
+workdir: /work
+
+env:
+  HOME: /home/agent
+  DISABLE_AUTOUPDATER: "1"
+  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1"
+
+resources:
+  vcpus: 4
+  ram_mib: 1024
+  disk_mib: 8192
+  default_timeout_ms: 300000
+
+network:
+  mode: proxy
+  io_timeout_secs: 300
+  allow:
+    - host: api.anthropic.com
+      paths: ["/v1/*"]
+      methods: ["GET", "POST"]
+    - host: registry.npmjs.org
+      paths: ["/*"]
+      methods: ["GET", "HEAD"]
+    - host: "*.alpinelinux.org"
+      paths: ["/*"]
+      methods: ["GET", "HEAD"]
+
+credentials:
+  - env: ANTHROPIC_API_KEY
+    hosts: ["api.anthropic.com"]
+    paths: ["/v1/*"]
+    methods: ["POST", "GET"]
+
+setup:
+  - "apk add --no-cache git bash ripgrep python3 ca-certificates"
+  - "npm install -g @anthropic-ai/claude-code"
+  - "mkdir -p /home/agent /work && chown -R 1000:1000 /home/agent /work"
+  - "claude --version"

@@ -1,7 +1,7 @@
 {
   "name": "ampul",
-  "version": "0.5.0",
-  "description": "Zero-dependency TypeScript SDK for ampul hardware-isolated single-file MicroVM sandboxes",
+  "version": "2.0.0-alpha.1",
+  "description": "Zero-dependency TypeScript SDK for ampul v2 — Zero-Trust, Branchable MicroVM Sandboxes for AI Agents",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",

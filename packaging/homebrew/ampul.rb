@@ -1,27 +1,25 @@
 class Ampul < Formula
-  desc "Hardware-isolated MicroVM sandboxes stored in a single portable SQLite file"
+  desc "Zero-Trust, Branchable MicroVM Sandboxes for AI Agents (zero Docker daemon, zero libkrun)"
   homepage "https://github.com/kilnlab/ampul"
-  version "0.5.0"
+  version "2.0.0-alpha.1"
   license any_of: ["Apache-2.0", "MIT"]
 
   on_macos do
     on_arm do
       url "https://github.com/kilnlab/ampul/releases/download/v#{version}/ampul-aarch64-apple-darwin.tar.gz"
-      sha256 "7431e734674bc92ceb1a99e0dfb699e03ae1340414e348022fa66f31737ebd4b"
+      sha256 "REPLACE_ON_RELEASE_AARCH64_APPLE_DARWIN"
     end
-
-    depends_on "slp/krun/libkrun"
   end
 
   on_linux do
     on_intel do
       url "https://github.com/kilnlab/ampul/releases/download/v#{version}/ampul-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "ae0fa9918a049e54250041ec639f63193e139f8bf6a51ecf07913370df5c8550"
+      sha256 "REPLACE_ON_RELEASE_X86_64_LINUX_GNU"
     end
 
     on_arm do
       url "https://github.com/kilnlab/ampul/releases/download/v#{version}/ampul-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "913749b0aaff442430897adc455cee23163407db7d72f383549ddcd6f1b02134"
+      sha256 "REPLACE_ON_RELEASE_AARCH64_LINUX_GNU"
     end
   end
 
@@ -31,6 +29,13 @@ class Ampul < Formula
       system "/usr/bin/codesign", "--entitlements", "entitlements.plist",
              "--force", "-s", "-", bin/"ampul"
     end
+  end
+
+  def caveats
+    <<~EOS
+      Run `ampul doctor && ampul prepare-assets` once to verify host hypervisor readiness
+      and download the pinned Linux guest kernel. No Docker daemon or libkrun required.
+    EOS
   end
 
   test do

@@ -4,43 +4,43 @@
 
 | Version | Supported |
 | ------- | --------- |
-| `0.5.x` | Yes       |
-| `< 0.5` | No        |
+| `2.0.x` (branch `v2`) | Yes |
+| `0.5.x` (`main`) | Security fixes only |
+| `< 0.5` | No |
 
-## Security Architecture & Threat Model
+## Security Architecture & Threat Model (`ampul` v2)
 
-`ampul` is designed to run untrusted code and AI-agent workloads inside **real hardware-virtualized Linux MicroVMs** (`KVM` on Linux, `Hypervisor.framework` on Apple Silicon via `libkrun`), while storing all state in a single portable SQLite file (`.amp`).
+`ampul` v2 is engineered for running untrusted code and autonomous AI Coding Agents (including full `--dangerously-skip-permissions` / `--dangerously-bypass-approvals-and-sandbox` modes) inside **real hardware-virtualized Linux MicroVMs** — Apple Silicon `Virtualization.framework` on macOS and Linux KVM `Firecracker` on Linux — with zero shared host kernel and zero background daemon.
 
-### Isolation Boundaries
+### Isolation & Zero-Exposure Boundaries
 
 1. **Hardware MicroVM Boundary (Guest Kernel != Host Kernel)**
-   - Every sandbox boots an isolated Linux guest kernel (`libkrunfw`) with dedicated vCPUs and bounded RAM (`policy.vcpus`, `policy.ram_mib`).
-   - Unlike container runtimes (`runc` / Docker without gVisor/Kata), a guest Linux kernel compromise or `CAP_SYS_ADMIN` inside the sandbox does not share the host kernel.
-   - Base images are mounted read-only as `EROFS` (`/dev/vda`), and large previous delta layers (>= 1 MiB) are mounted read-only as `EROFS` (`/dev/vdb`) so the guest cannot tamper with cached host layers or exhaust guest `tmpfs` RAM.
+   - Every sandbox boots an isolated Linux guest kernel (default 5.96 MiB minimal `allnoconfig` kernel or pinned Firecracker CI Linux 6.1.155) with dedicated vCPUs, bounded guest RAM, and an unprivileged guest execution default (`uid=1000`, `gid=1000`).
+   - Each sandbox runs on its own O(1) CoW sparse `ext4` disk (`clonefile()` / `FICLONE`) — ephemeral by default, discarded automatically on exit.
+   - Restored Live-RAM branches execute the **Clone-Safety Quartet** before running guest code: UTC clock sync, host-entropy `RNDRESEEDCRNG` CSPRNG rekeying, fresh ephemeral proxy CA, and fresh `AF_VSOCK` channel.
 
-2. **Network Isolation & Airgapped `-p` Port Forwarding**
-   - Sandboxes default to `network=none`, combining disabled `libkrun` implicit networking with a guest `unshare -n` network namespace. Outbound internet and LAN egress are blocked.
-   - Explicit port forwarding (`-p HOST_PORT:GUEST_PORT`) binds **exclusively on `127.0.0.1`** on the host and tunnels connections to guest `127.0.0.1:<GUEST_PORT>` over `virtio-vsock` (`AF_VSOCK`). This preserves `network=none` (zero outbound internet egress) while enabling local HTTP/API preview and automated browser tests.
-   - Host TCP listeners are RAII-scoped to the MicroVM lifetime and released immediately when the command, shell, or warm session exits.
+2. **Fail-Closed L3 Firewall & Zero-Exposure L7 TLS/WebSocket MITM Proxy (`ampul-netproxy`)**
+   - Default network mode is **`network=none`** (all guest Ethernet frames dropped on the host before reaching any IP stack).
+   - Under **`network=proxy`**, an in-process host `smoltcp` L3 firewall physically drops IPv6, UDP/DNS tunneling, ICMP, cloud metadata (`169.254.169.254`), and every direct internet IP; only TCP to the host virtual gateway proxy port is accepted.
+   - The host L7 proxy enforces fail-closed `(Host, Path, Method)` allowlists (rejecting `..`, `%2e`, `%2f`, `%5c`, `%00`, domain fronting, and wildcard `*` credential hosts) and SSRF blocking on loopback (`127.0.0.0/8`), RFC1918 LAN, CGNAT (`100.64.0.0/10`), and link-local metadata (`169.254.0.0/16`).
+   - **Zero secrets in guest RAM or ext4 disk**: real host API keys (`from_host_env`) and live-refreshed OAuth tokens (`from_host_json_file`) never enter the MicroVM. The guest only ever receives CSPRNG placeholders (`amp_tok_*`, synthetic `exp=2099` JWTs, or random UUIDs). The host proxy swaps placeholders for real secrets strictly on outbound allowlisted requests (HTTP/1.1, Keep-Alive, SSE, and WebSocket `wss://`).
+   - **Defense-in-depth scrubbing**: `StreamingScrubber` redacts all active (and rotated) host secrets across gzip-decompressed HTTP bodies, live SSE streams (even split across chunk boundaries), WebSocket server frames (length-preserving), live `stdout`/`stderr`, PTY output, and audit reports.
 
-3. **Secret-Free by Construction (`.amp` Portability)**
-   - Runtime secrets (`--secret NAME`) are injected into guest memory at execution time only.
-   - SQLite `BEFORE INSERT` triggers (`trg_policy_env_no_secret` and `trg_secret_decl_no_policy_env`) enforce at the database layer that declared secret names can never collide with persisted `policy.env` entries.
-   - `StreamingScrubber` redacts all active secret values (even split across arbitrary chunk boundaries) from live `stdout`/`stderr`, persisted snapshot outputs, command arguments, and notes before anything reaches disk.
-   - `ampul put` and `Ampulfile COPY` never record host filesystem paths in `.amp`.
-   - *Important limitation*: if untrusted guest code intentionally copies an injected secret value into a file inside the guest filesystem (e.g., `echo "$API_KEY" > /tmp/leak`), that file is captured in the snapshot delta tree like any other guest file. Only inject secrets into steps that genuinely require them, and run `ampul verify` / `ampul diff` before sharing `.amp` files built with `--secret`.
+3. **Isolated Host Filesystem Boundary (`CowSync` + Guarded `apply`)**
+   - Direct host `:rw` bind mounts are refused fail-closed. `-v HOST:GUEST` copies host files into the isolated guest `ext4` disk, skipping sensitive credential files by default (`.env`, `.env.*`, `.ssh/**`, `.aws/**`, `.npmrc`, `.pypirc`, `.netrc`, `id_rsa*`, `id_ed25519*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`).
+   - Host symlinks escaping the mounted root are refused fail-closed, and in-root symlinks (`notes.txt -> .env`) have their canonical targets re-checked against the sensitive-path filter.
+   - `ampul apply` validates every guest path against traversal, rejects host symlink escapes step-by-step, writes atomically via temp file + `rename`, and blocks `.git/hooks/**`, `.git/config`, `.gitattributes`, and `.gitmodules` by default (`--allow-git-control` required to override).
 
-4. **Host Filesystem & Process Safety**
-   - `ampul apply` validates every extracted path against traversal (`..`) and rejects symlinks escaping the target host directory unless `--allow-unsafe-symlinks` is explicitly passed.
-   - `Ampulfile COPY` rejects absolute paths or `..` components escaping the build context directory.
-   - Every MicroVM worker is coupled to a parent-death pipe watchdog (and `PR_SET_PDEATHSIG(SIGKILL)` on Linux) so a `SIGKILL` of the parent process terminates the worker immediately without leaving orphan VMs.
-   - Captured output is bounded per stream by `policy.max_output_bytes` (default 16 MiB) to prevent memory/disk exhaustion from runaway guest output.
+4. **Airgapped Local Port Forwarding & Orphan Prevention**
+   - `-p HOST:GUEST` binds host TCP listeners on `127.0.0.1` by default and tunnels over `AF_VSOCK` without granting outbound internet egress (`network=none`).
+   - Every MicroVM process installs a parent-death pipe watchdog (and `PR_SET_PDEATHSIG(SIGKILL)` on Linux) so even `SIGKILL` of the parent terminates child VMs cleanly with zero orphans.
 
 ### Out of Scope
 
-- Host hardware, firmware, or hypervisor vulnerabilities (KVM / Apple Silicon `Hypervisor.framework` / `libkrun` bugs).
-- Side-channel attacks across shared physical CPU cores.
-- Explicit `--network host` sandboxes accessing services reachable from the host network.
+- Host OS, CPU, firmware, or hypervisor vulnerabilities (Apple `Virtualization.framework` / Linux KVM / Firecracker bugs).
+- Physical hardware side-channel attacks across shared CPU cores.
+- Data intentionally sent by guest code to an explicitly allowlisted `(Host, Path, Method)` endpoint.
+- Explicit opt-ins (`--allow-root`, `--allow-sensitive-mount`, `--allow-git-control`, `block_private_ips: false`).
 
 ## Reporting a Vulnerability
 
@@ -50,8 +50,8 @@ Instead, report vulnerabilities privately through GitHub Security Advisories:
 - https://github.com/kilnlab/ampul/security/advisories/new
 
 Please include:
-- A clear description of the issue and affected component (`erofs`, `oci`, `store`, `tree`, `vm`, `cli`, or `mcp`).
+- A clear description of the issue and affected crate (`ampul-core`, `ampul-init`, `ampul-netproxy`, `ampul-image`, `ampul-hypervisor`, `ampul-control`, or `ampul-cli`).
 - Steps to reproduce or a minimal proof of concept.
-- Your OS, architecture, `ampul --version`, and `libkrun` version (`ampul doctor`).
+- Your OS, architecture, and `ampul doctor --json` output.
 
 We aim to acknowledge reports within 48 hours and coordinate a fix and advisory promptly.

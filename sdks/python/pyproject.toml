@@ -4,11 +4,11 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ampul"
-version = "0.5.0"
-description = "Zero-dependency Python SDK for ampul hardware-isolated single-file MicroVM sandboxes"
+version = "2.0.0a1"
+description = "Zero-dependency Python SDK for ampul v2 — Zero-Trust, Branchable MicroVM Sandboxes for AI Agents"
 requires-python = ">=3.9"
 license = { text = "Apache-2.0 OR MIT" }
-keywords = ["microvm", "sandbox", "ai-agent", "mcp", "sqlite", "libkrun"]
+keywords = ["microvm", "sandbox", "ai-agent", "mcp", "virtualization", "firecracker"]
 dependencies = []
 
 [tool.setuptools]

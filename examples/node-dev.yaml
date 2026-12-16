@@ -1,0 +1,35 @@
+# Declarative Zero-Exposure Node.js / TypeScript sandbox template.
+#
+# Build once:
+#   ampul template build --spec examples/node-dev.yaml -t node-agent:v1 --allow-root-setup
+#
+# Preview guest dev server on host 127.0.0.1:3000 even under airgapped network=none:
+#   ampul run --rm -p 3000:3000 -v ./my-app:/work node-agent:v1 -- npm run dev
+
+version: "2"
+name: node-agent:v1
+image: node:22-alpine
+workdir: /work
+
+env:
+  NODE_ENV: development
+  NPM_CONFIG_UPDATE_NOTIFIER: "false"
+
+resources:
+  vcpus: 2
+  ram_mib: 1024
+  disk_mib: 8192
+
+network:
+  mode: proxy
+  allow:
+    - host: registry.npmjs.org
+      paths: ["/*"]
+      methods: ["GET", "HEAD"]
+    - host: "*.alpinelinux.org"
+      paths: ["/*"]
+      methods: ["GET", "HEAD"]
+
+setup:
+  - "apk add --no-cache git bash ripgrep"
+  - "mkdir -p /work && chown 1000:1000 /work"

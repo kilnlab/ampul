@@ -1,0 +1,39 @@
+# Declarative Zero-Exposure Python development & AI agent sandbox template.
+#
+# Build once (0-VM-boot cache hit on repeat builds):
+#   ampul template build --spec examples/python-dev.yaml -t py-agent:v1 --allow-root-setup
+#
+# Run with --review to inspect diffs and atomically apply edits back to host:
+#   ampul run --spec examples/python-dev.yaml --review -v ./my-project:/work -- pytest -q
+
+version: "2"
+name: py-agent:v1
+image: python:3.12-alpine
+workdir: /work
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+
+resources:
+  vcpus: 2
+  ram_mib: 512
+  disk_mib: 8192
+
+network:
+  mode: proxy
+  allow:
+    - host: pypi.org
+      paths: ["/*"]
+      methods: ["GET", "HEAD"]
+    - host: files.pythonhosted.org
+      paths: ["/*"]
+      methods: ["GET", "HEAD"]
+    - host: "*.alpinelinux.org"
+      paths: ["/*"]
+      methods: ["GET", "HEAD"]
+
+setup:
+  - "apk add --no-cache git bash ripgrep"
+  - "pip install --no-cache-dir pytest ruff"
+  - "mkdir -p /work && chown 1000:1000 /work"

@@ -1,73 +1,15 @@
 /**
- * Thin zero-dependency TypeScript/Node.js SDK for ampul hardware-isolated MicroVM sandboxes.
+ * Zero-dependency TypeScript / Node.js SDK for ampul v2 —
+ * Zero-Trust, Branchable MicroVM Sandboxes for AI Agents.
  *
- * Drives `ampul mcp <file.amp>` over stdio JSON-RPC 2.0 so every `exec()` call runs inside a
- * warm RAII MicroVM (~4.5 ms/cmd + atomic ACID snapshot commit) and every DAG operation
- * (`fork`, `checkout`, `rollback`, `diff`, `log`, `merge`, `readFile`, `apply`) answers in < 1 ms.
+ * Drives `ampul mcp` over Stdio JSON-RPC 2.0 (with RAII parent-death watchdog) for:
+ *   - Persistent warm MicroVM sessions (~1-2 ms exec, native file R/W, offline diff, atomic apply)
+ *   - Live-RAM + O(1) CoW parallel Best-of-N MicroVM fan-out (`snapshot` -> `fanout` -> `promote`)
+ *   - Stateless Zero-Exposure `run` and audit ledger inspection
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createInterface, type Interface } from "node:readline";
-
-export interface AmpulOptions {
-  image?: string;
-  branch?: string;
-  network?: "none" | "host";
-  ports?: string[];
-  secrets?: string[];
-  ampulBin?: string;
-}
-
-export interface ExecOptions {
-  workdir?: string;
-  env?: Record<string, string>;
-  timeoutMs?: number;
-  note?: string;
-}
-
-export interface ExecResult {
-  snapshot_id: string;
-  short_id: string;
-  branch: string;
-  exit_code: number;
-  duration_ms: number;
-  delta_tar_bytes: number;
-  stdout: string;
-  stderr: string;
-}
-
-export interface BranchResult {
-  branch: string;
-  head_id: string;
-  short_id: string;
-  checked_out?: boolean;
-  active_branch?: string;
-}
-
-export interface DiffEntry {
-  kind: string;
-  symbol: string;
-  path: string;
-  entry_kind: string;
-  mode: string | null;
-  size: number | null;
-  opaque: boolean;
-  symlink_target: string | null;
-}
-
-export interface MergeResult {
-  snapshot_id: string;
-  short_id: string;
-  base_id: string;
-  already_up_to_date: boolean;
-  fast_forward: boolean;
-  changes_applied: number;
-}
-
-interface PendingRpc {
-  resolve: (value: unknown) => void;
-  reject: (err: Error) => void;
-}
+import readline from "node:readline";
 
 export class AmpulError extends Error {
   constructor(message: string) {
@@ -76,91 +18,234 @@ export class AmpulError extends Error {
   }
 }
 
-export class AmpulSandbox {
-  public readonly path: string;
-  private readonly opts: AmpulOptions;
-  private proc: ChildProcessWithoutNullStreams | null = null;
-  private rl: Interface | null = null;
-  private nextId = 1;
-  private pending = new Map<number, PendingRpc>();
-  private stderrBuf = "";
+export interface AmpulClientOptions {
+  ampulBin?: string;
+  stateDir?: string;
+  env?: NodeJS.ProcessEnv;
+}
 
-  constructor(path: string, opts: AmpulOptions = {}) {
-    this.path = path;
-    this.opts = opts;
+export interface StartSandboxOptions {
+  image?: string;
+  specPath?: string;
+  diskPath?: string;
+  workspace?: string;
+  branch?: string;
+  workdir?: string;
+  vcpus?: number;
+  ramMib?: number;
+  env?: string[];
+  mounts?: string[];
+  ports?: string[];
+  allowRoot?: boolean;
+  persistDisk?: boolean;
+  allowSensitiveMounts?: boolean;
+  timeoutMs?: number;
+}
+
+export interface ExecOptions {
+  workdir?: string;
+  env?: string[];
+  timeoutMs?: number;
+}
+
+export interface ExecResult {
+  session_id: string;
+  exit_code: number;
+  stdout: string;
+  stderr: string;
+  exec_ms: number;
+  fs_dirty: boolean;
+  timed_out: boolean;
+  redactions: number;
+  audit: Record<string, unknown>;
+}
+
+export interface FanoutOptions {
+  fromSnapshot: string;
+  commands: Array<string | string[]>;
+  branches?: number;
+  branchNames?: string[];
+  outDir?: string;
+  specPath?: string;
+  workdir?: string;
+  timeoutMs?: number;
+  env?: string[];
+  cold?: boolean;
+  allowRoot?: boolean;
+}
+
+function normalizeCommand(cmd: string | string[]): string[] {
+  return typeof cmd === "string" ? ["/bin/sh", "-c", cmd] : cmd;
+}
+
+export class WarmSandbox {
+  readonly sessionId: string;
+  readonly bootMs: number;
+  readonly diskPath: string;
+  readonly info: Record<string, unknown>;
+  private readonly client: AmpulClient;
+  private closed = false;
+
+  constructor(client: AmpulClient, info: Record<string, unknown>) {
+    this.client = client;
+    this.info = info;
+    this.sessionId = String(info.session_id);
+    this.bootMs = Number(info.boot_ms ?? 0);
+    this.diskPath = String(info.disk_path ?? "");
   }
 
-  async open(): Promise<this> {
-    if (this.proc && !this.proc.killed) {
-      return this;
-    }
-    const bin = this.opts.ampulBin ?? "ampul";
-    const args = ["mcp", this.path];
-    if (this.opts.image) args.push("--image", this.opts.image);
-    if (this.opts.branch) args.push("--branch", this.opts.branch);
-    if (this.opts.network) args.push("--network", this.opts.network);
-    for (const p of this.opts.ports ?? []) {
-      args.push("--publish", p);
-    }
-    for (const s of this.opts.secrets ?? []) {
-      args.push("--secret", s);
-    }
+  async exec(command: string | string[], opts: ExecOptions = {}): Promise<ExecResult> {
+    const args: Record<string, unknown> = {
+      session_id: this.sessionId,
+      command: normalizeCommand(command),
+    };
+    if (opts.workdir !== undefined) args.workdir = opts.workdir;
+    if (opts.env?.length) args.env = opts.env;
+    if (opts.timeoutMs !== undefined) args.timeout_ms = opts.timeoutMs;
+    return (await this.client.callTool("sandbox_exec", args)) as unknown as ExecResult;
+  }
 
-    const proc = spawn(bin, args, { stdio: ["pipe", "pipe", "pipe"] });
+  async readFile(path: string): Promise<string> {
+    const res = await this.client.callTool("sandbox_read_file", {
+      session_id: this.sessionId,
+      path,
+    });
+    return String(res.content ?? "");
+  }
+
+  async writeFile(path: string, content: string, mode = 0o644): Promise<number> {
+    const res = await this.client.callTool("sandbox_write_file", {
+      session_id: this.sessionId,
+      path,
+      content,
+      mode,
+    });
+    return Number(res.bytes ?? content.length);
+  }
+
+  async diff(
+    againstHost: string,
+    opts: { prefix?: string; patch?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
+    return this.client.callTool("sandbox_diff", {
+      session_id: this.sessionId,
+      against_host: againstHost,
+      prefix: opts.prefix ?? "/work",
+      patch: opts.patch ?? false,
+    });
+  }
+
+  async apply(
+    toHost: string,
+    opts: {
+      fromGuest?: string;
+      dryRun?: boolean;
+      delete?: boolean;
+      allowGitControl?: boolean;
+    } = {},
+  ): Promise<Record<string, unknown>> {
+    return this.client.callTool("sandbox_apply", {
+      session_id: this.sessionId,
+      to_host: toHost,
+      from_guest: opts.fromGuest ?? "/work",
+      dry_run: opts.dryRun ?? false,
+      delete: opts.delete ?? false,
+      allow_git_control: opts.allowGitControl ?? false,
+    });
+  }
+
+  async stop(): Promise<Record<string, unknown> | null> {
+    if (this.closed) return null;
+    this.closed = true;
+    return this.client.callTool("sandbox_stop", { session_id: this.sessionId });
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.stop();
+  }
+}
+
+export class AmpulClient {
+  private readonly ampulBin: string;
+  private readonly stateDir?: string;
+  private readonly env?: NodeJS.ProcessEnv;
+  private proc: ChildProcessWithoutNullStreams | null = null;
+  private pending = new Map<
+    number,
+    { resolve: (v: Record<string, unknown>) => void; reject: (e: Error) => void }
+  >();
+  private nextId = 0;
+  private stderrBuf = "";
+
+  constructor(opts: AmpulClientOptions = {}) {
+    this.ampulBin = opts.ampulBin ?? "ampul";
+    this.stateDir = opts.stateDir;
+    this.env = opts.env;
+  }
+
+  async open(): Promise<Record<string, unknown>> {
+    if (this.proc) return {};
+    const args = ["mcp"];
+    if (this.stateDir) args.push("--state-dir", this.stateDir);
+    const proc = spawn(this.ampulBin, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: this.env ? { ...process.env, ...this.env } : process.env,
+    });
     this.proc = proc;
-    proc.stderr.on("data", (chunk: Buffer) => {
-      this.stderrBuf += chunk.toString("utf8");
-    });
-    proc.on("exit", (code) => {
-      const err = new AmpulError(
-        `ampul mcp exited (code=${code}): ${this.stderrBuf.trim()}`,
-      );
-      for (const p of this.pending.values()) p.reject(err);
-      this.pending.clear();
+
+    proc.stderr.setEncoding("utf8");
+    proc.stderr.on("data", (chunk: string) => {
+      this.stderrBuf += chunk;
     });
 
-    const rl = createInterface({ input: proc.stdout, crlfDelay: Infinity });
-    this.rl = rl;
+    const rl = readline.createInterface({ input: proc.stdout });
     rl.on("line", (line) => {
-      const trimmed = line.trim();
-      if (!trimmed) return;
-      const msg = JSON.parse(trimmed) as {
-        id?: number;
-        result?: unknown;
-        error?: { message?: string };
-      };
-      if (msg.id === undefined) return;
-      const entry = this.pending.get(msg.id);
-      if (!entry) return;
-      this.pending.delete(msg.id);
-      if (msg.error) {
-        entry.reject(new AmpulError(msg.error.message ?? JSON.stringify(msg.error)));
-      } else {
-        entry.resolve(msg.result);
+      if (!line.trim()) return;
+      try {
+        const msg = JSON.parse(line) as {
+          id?: number;
+          result?: Record<string, unknown>;
+          error?: { message?: string };
+        };
+        if (msg.id !== undefined) {
+          const waiter = this.pending.get(msg.id);
+          if (waiter) {
+            this.pending.delete(msg.id);
+            if (msg.error) {
+              waiter.reject(new AmpulError(`RPC error: ${JSON.stringify(msg.error)}`));
+            } else {
+              waiter.resolve(msg.result ?? {});
+            }
+          }
+        }
+      } catch (err) {
+        // Ignore malformed noise on stdout
       }
     });
 
-    await this.rpc("initialize", {
-      protocolVersion: "2024-11-05",
-      capabilities: {},
-      clientInfo: { name: "ampul-typescript", version: "0.5.0" },
+    proc.on("exit", (code) => {
+      for (const [, waiter] of this.pending) {
+        waiter.reject(
+          new AmpulError(`ampul mcp exited unexpectedly (code=${code}): ${this.stderrBuf.trim()}`),
+        );
+      }
+      this.pending.clear();
+      this.proc = null;
     });
-    this.notify("notifications/initialized");
-    return this;
+
+    return this.rpc("initialize", {});
   }
 
   async close(): Promise<void> {
     const proc = this.proc;
     this.proc = null;
-    this.rl?.close();
-    this.rl = null;
     if (!proc) return;
     proc.stdin.end();
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
         proc.kill("SIGKILL");
         resolve();
-      }, 5000);
+      }, 8000);
       proc.once("exit", () => {
         clearTimeout(timer);
         resolve();
@@ -172,149 +257,118 @@ export class AmpulSandbox {
     await this.close();
   }
 
-  async exec(command: string, opts: ExecOptions = {}): Promise<ExecResult> {
-    const args: Record<string, unknown> = { command };
-    if (opts.workdir !== undefined) args.workdir = opts.workdir;
-    if (opts.env !== undefined) args.env = opts.env;
-    if (opts.timeoutMs !== undefined) args.timeout_ms = opts.timeoutMs;
-    if (opts.note !== undefined) args.note = opts.note;
-    return this.callTool<ExecResult>("sandbox_exec", args);
-  }
-
-  async fork(
-    branch: string,
-    opts: { from?: string; checkout?: boolean } = {},
-  ): Promise<BranchResult> {
-    const args: Record<string, unknown> = {
-      branch,
-      checkout: opts.checkout ?? false,
-    };
-    if (opts.from !== undefined) args.from = opts.from;
-    return this.callTool<BranchResult>("sandbox_fork", args);
-  }
-
-  async checkout(branch: string): Promise<BranchResult> {
-    return this.callTool<BranchResult>("sandbox_checkout", { branch });
-  }
-
-  async rollback(target: string): Promise<BranchResult> {
-    return this.callTool<BranchResult>("sandbox_rollback", { target });
-  }
-
-  async diff(from = "@root", to = "HEAD"): Promise<DiffEntry[]> {
-    const res = await this.callTool<{ items: DiffEntry[] }>("sandbox_diff", {
-      from,
-      to,
-    });
-    return res.items;
-  }
-
-  async log(ref = "HEAD", limit = 20): Promise<unknown[]> {
-    const res = await this.callTool<{ snapshots: unknown[] }>("sandbox_log", {
-      ref,
-      limit,
-    });
-    return res.snapshots;
-  }
-
-  async merge(source: string, note = ""): Promise<MergeResult> {
-    return this.callTool<MergeResult>("sandbox_merge", { source, note });
-  }
-
-  async readFile(path: string, ref = "HEAD"): Promise<string> {
-    const res = await this.callTool<{ content: string }>("sandbox_read_file", {
-      path,
-      ref,
-    });
-    return res.content;
-  }
-
-  async apply(
-    to: string,
-    opts: { from?: string; ref?: string; dryRun?: boolean } = {},
-  ): Promise<unknown> {
-    const args: Record<string, unknown> = {
-      to,
-      ref: opts.ref ?? "HEAD",
-      dry_run: opts.dryRun ?? false,
-    };
-    if (opts.from !== undefined) args.from = opts.from;
-    return this.callTool("sandbox_apply", args);
-  }
-
-  async branches(): Promise<{
-    active_branch: string;
-    branches: Array<{ name: string; head_id: string; short_id: string; active: boolean }>;
-  }> {
-    return this.callTool("sandbox_branches", {});
-  }
-
-  async writeFile(
-    path: string,
-    content: string,
-    opts: { mode?: string; note?: string } = {},
-  ): Promise<{ snapshot_id: string; short_id: string; branch: string; path: string; bytes: number }> {
-    return this.callTool("sandbox_write_file", {
-      path,
-      content,
-      mode: opts.mode ?? "0644",
-      note: opts.note ?? "",
-    });
-  }
-
-  async parallelExec(
-    tasks: Array<{
-      branch: string;
-      command: string;
-      workdir?: string;
-      timeout_ms?: number;
-      note?: string;
-    }>,
-    from = "HEAD",
-  ): Promise<{ from: string; wall_ms: number; results: Array<Record<string, unknown>> }> {
-    return this.callTool("sandbox_parallel_exec", { from, tasks });
-  }
-
-  async gc(): Promise<{
-    snapshots_removed: number;
-    trees_removed: number;
-    manifests_removed: number;
-    chunks_removed: number;
-    bytes_before: number;
-    bytes_after: number;
-    bytes_reclaimed: number;
-  }> {
-    return this.callTool("sandbox_gc", {});
-  }
-
-  private notify(method: string, params?: Record<string, unknown>): void {
-    if (!this.proc) throw new AmpulError("sandbox not open");
-    const msg: Record<string, unknown> = { jsonrpc: "2.0", method };
-    if (params !== undefined) msg.params = params;
-    this.proc.stdin.write(JSON.stringify(msg) + "\n");
-  }
-
-  private async rpc(method: string, params: Record<string, unknown>): Promise<unknown> {
+  private async rpc(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<Record<string, unknown>> {
     if (!this.proc) await this.open();
     const proc = this.proc;
-    if (!proc) throw new AmpulError("sandbox not open");
-    const id = this.nextId++;
-    const req = { jsonrpc: "2.0", id, method, params };
+    if (!proc) throw new AmpulError("ampul mcp process not running");
+    const id = ++this.nextId;
+    const payload = JSON.stringify(
+      params !== undefined ? { jsonrpc: "2.0", id, method, params } : { jsonrpc: "2.0", id, method },
+    );
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
-      proc.stdin.write(JSON.stringify(req) + "\n");
+      proc.stdin.write(payload + "\n");
     });
   }
 
-  private async callTool<T>(name: string, args: Record<string, unknown>): Promise<T> {
-    const res = (await this.rpc("tools/call", {
-      name,
-      arguments: args,
-    })) as { content: Array<{ text: string }>; isError?: boolean };
-    const text = res.content[0]?.text ?? "";
+  async listTools(): Promise<Array<Record<string, unknown>>> {
+    const res = await this.rpc("tools/list", {});
+    return (res.tools as Array<Record<string, unknown>>) ?? [];
+  }
+
+  async callTool(name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const res = await this.rpc("tools/call", { name, arguments: args });
+    const content = (res.content as Array<{ text?: string }>) ?? [];
+    const text = content[0]?.text ?? "";
     if (res.isError) {
-      throw new AmpulError(text);
+      throw new AmpulError(`${name} failed: ${text}`);
     }
-    return JSON.parse(text) as T;
+    return text ? (JSON.parse(text) as Record<string, unknown>) : {};
+  }
+
+  async startSandbox(opts: StartSandboxOptions = {}): Promise<WarmSandbox> {
+    const args: Record<string, unknown> = {
+      allow_root: opts.allowRoot ?? false,
+      persist_disk: opts.persistDisk ?? false,
+      allow_sensitive_mounts: opts.allowSensitiveMounts ?? false,
+    };
+    if (opts.image !== undefined) args.image = opts.image;
+    if (opts.specPath !== undefined) args.spec_path = opts.specPath;
+    if (opts.diskPath !== undefined) args.disk_path = opts.diskPath;
+    if (opts.workspace !== undefined) args.workspace = opts.workspace;
+    if (opts.branch !== undefined) args.branch = opts.branch;
+    if (opts.workdir !== undefined) args.workdir = opts.workdir;
+    if (opts.vcpus !== undefined) args.vcpus = opts.vcpus;
+    if (opts.ramMib !== undefined) args.ram_mib = opts.ramMib;
+    if (opts.env?.length) args.env = opts.env;
+    if (opts.mounts?.length) args.mounts = opts.mounts;
+    if (opts.ports?.length) args.ports = opts.ports;
+    if (opts.timeoutMs !== undefined) args.timeout_ms = opts.timeoutMs;
+    const info = await this.callTool("sandbox_start", args);
+    return new WarmSandbox(this, info);
+  }
+
+  async snapshot(opts: {
+    image?: string;
+    specPath?: string;
+    diskPath?: string;
+    outDir?: string;
+    workdir?: string;
+    vcpus?: number;
+    ramMib?: number;
+    mounts?: string[];
+    warmupCommand?: string | string[];
+    allowRoot?: boolean;
+  }): Promise<Record<string, unknown>> {
+    const args: Record<string, unknown> = { allow_root: opts.allowRoot ?? false };
+    if (opts.image !== undefined) args.image = opts.image;
+    if (opts.specPath !== undefined) args.spec_path = opts.specPath;
+    if (opts.diskPath !== undefined) args.disk_path = opts.diskPath;
+    if (opts.outDir !== undefined) args.out_dir = opts.outDir;
+    if (opts.workdir !== undefined) args.workdir = opts.workdir;
+    if (opts.vcpus !== undefined) args.vcpus = opts.vcpus;
+    if (opts.ramMib !== undefined) args.ram_mib = opts.ramMib;
+    if (opts.mounts?.length) args.mounts = opts.mounts;
+    if (opts.warmupCommand !== undefined) {
+      args.warmup_command = normalizeCommand(opts.warmupCommand);
+    }
+    return this.callTool("sandbox_snapshot", args);
+  }
+
+  async fanout(opts: FanoutOptions): Promise<Record<string, unknown>> {
+    const args: Record<string, unknown> = {
+      from_snapshot: opts.fromSnapshot,
+      commands: opts.commands.map(normalizeCommand),
+      cold: opts.cold ?? false,
+      allow_root: opts.allowRoot ?? false,
+    };
+    if (opts.branches !== undefined) args.branches = opts.branches;
+    if (opts.branchNames?.length) args.branch_names = opts.branchNames;
+    if (opts.outDir !== undefined) args.out_dir = opts.outDir;
+    if (opts.specPath !== undefined) args.spec_path = opts.specPath;
+    if (opts.workdir !== undefined) args.workdir = opts.workdir;
+    if (opts.timeoutMs !== undefined) args.timeout_ms = opts.timeoutMs;
+    if (opts.env?.length) args.env = opts.env;
+    return this.callTool("sandbox_fanout", args);
+  }
+
+  async promote(
+    branch: string,
+    opts: { fanoutDir: string; target?: string; keepLosers?: boolean },
+  ): Promise<Record<string, unknown>> {
+    const args: Record<string, unknown> = {
+      branch,
+      fanout_dir: opts.fanoutDir,
+      keep_losers: opts.keepLosers ?? false,
+    };
+    if (opts.target !== undefined) args.target = opts.target;
+    return this.callTool("sandbox_promote", args);
+  }
+
+  async audit(path?: string): Promise<Record<string, unknown>> {
+    return this.callTool("sandbox_audit", path ? { path } : {});
   }
 }
