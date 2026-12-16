@@ -127,7 +127,7 @@ pub fn exec_interactive(
     if allocate_pty {
         SIGWINCH_PENDING.store(false, Ordering::SeqCst);
         unsafe {
-            libc::signal(libc::SIGWINCH, handle_sigwinch as usize);
+            libc::signal(libc::SIGWINCH, handle_sigwinch as *const () as usize);
         }
     }
 

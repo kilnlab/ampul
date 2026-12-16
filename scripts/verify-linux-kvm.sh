@@ -34,7 +34,9 @@ sudo ip link set ampul-px0 master ampul-br0
 sudo ip link set ampul-br0 up
 sudo ip link set ampul-fc0 up
 sudo ip link set ampul-px0 up
-ip link show ampul-br0 ampul-fc0 ampul-px0
+for dev in ampul-br0 ampul-fc0 ampul-px0; do
+  ip link show dev "$dev"
+done
 
 echo "==> [3/6] Installing Firecracker ${FC_VERSION} (${ARCH}) into ~/.ampul/bin/firecracker"
 mkdir -p "$HOME/.ampul/bin"

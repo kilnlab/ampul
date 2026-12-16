@@ -154,7 +154,7 @@ pub fn is_sensitive_rel_path(rel: &str) -> bool {
         }
     }
     let leaf = lower.rsplit('/').next().unwrap_or(&lower);
-    if leaf == ".env"
+    leaf == ".env"
         || leaf.starts_with(".env.")
         || matches!(leaf, ".npmrc" | ".pypirc" | ".netrc")
         || leaf == "id_rsa"
@@ -165,10 +165,6 @@ pub fn is_sensitive_rel_path(rel: &str) -> bool {
         || leaf.ends_with(".key")
         || leaf.ends_with(".p12")
         || leaf.ends_with(".pfx")
-    {
-        return true;
-    }
-    false
 }
 
 /// Default ephemeral build-cache / bytecode directories skipped during mount, diff, and apply.

@@ -1272,8 +1272,8 @@ fn run(cli: Cli) -> ampul_core::Result<i32> {
         } => {
             CANCEL_SIGNAL.store(false, Ordering::SeqCst);
             unsafe {
-                libc::signal(libc::SIGINT, handle_cancel_signal as usize);
-                libc::signal(libc::SIGTERM, handle_cancel_signal as usize);
+                libc::signal(libc::SIGINT, handle_cancel_signal as *const () as usize);
+                libc::signal(libc::SIGTERM, handle_cancel_signal as *const () as usize);
             }
             let stop = Arc::new(AtomicBool::new(false));
             let stop_poll = Arc::clone(&stop);
@@ -1368,9 +1368,9 @@ fn execute_run_command(json_mode: bool, args: RunCommandArgs) -> ampul_core::Res
     let raw_tty_active = args.tty && stdin_is_tty();
     unsafe {
         if !raw_tty_active {
-            libc::signal(libc::SIGINT, handle_cancel_signal as usize);
+            libc::signal(libc::SIGINT, handle_cancel_signal as *const () as usize);
         }
-        libc::signal(libc::SIGTERM, handle_cancel_signal as usize);
+        libc::signal(libc::SIGTERM, handle_cancel_signal as *const () as usize);
     }
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_bridge = Arc::clone(&cancel);

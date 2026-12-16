@@ -636,7 +636,7 @@ impl DaemonHandle {
             }
         }
         if let Ok(mut races) = self.state.races.write() {
-            for (_, race) in races.iter() {
+            for race in races.values() {
                 let _ = fs::remove_dir_all(&race.staging_dir);
             }
             races.clear();
